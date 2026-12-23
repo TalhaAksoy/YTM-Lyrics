@@ -24,6 +24,18 @@ browserAPI.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false, items: [] }));
     return true;
   }
+  if (msg.type === 'otherLyrics') {
+    otherLyrics(msg.track || {}, msg.rejected || [])
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false, error: 'internal' }));
+    return true;
+  }
+  if (msg.type === 'publishLyrics') {
+    publishLyrics(msg.record || {})
+      .then(sendResponse)
+      .catch(e => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+    return true;
+  }
   if (msg.type === 'checkLyrics') {
     sendResponse({ same: sameLyrics(msg.a, msg.b) });
     return false;
@@ -58,6 +70,38 @@ async function fetchLyrics(track) {
   const sawError = !!l.e || !!x.e;
   return sawError ? { ok: false, error: 'fetch-failed' } : { ok: true, data: null };
 }
+
+// "Not this song": the best match whose words differ from everything the user
+// already turned down.
+async function otherLyrics(track, rejected) {
+  // Turning down the very text YouTube shows overrules it as a reference.
+  const reference = track.reference && isRejected(track.reference, rejected) ? '' : track.reference;
+  const res = await fetchLyrics({ ...track, reference, rejected });
+  if (res.data) return res;
+
+  // Nothing else proves itself. The user asked for alternatives and sees whose
+  // song it is, so a same-titled entry by another artist may be offered too.
+  const parts = titleParts(track);
+  const lead = splitArtists(track.artist)[0] || '';
+  const queries = track.artistTrusted === false && parts.length > 1
+    ? [{ title: parts[1], artist: parts[0] }, { title: parts[0], artist: parts[1] }]
+    : [{ title: bareTitle(track.title, lead), artist: lead }, { title: bareTitle(track.title, lead) }];
+  for (const q of queries) {
+    const { items } = await searchLyrics(q);
+    const hit = items.find(it =>
+      titleCost(norm(q.title), norm(it.title), new Set(clean(it.artist).split(' '))) !== null &&
+      !isRejected(linesText(it.res), rejected));
+    if (hit) {
+      const { title, artist, duration } = hit;
+      return { ok: true, data: { ...hit.res, match: { title, artist, duration, cost: 99 } } };
+    }
+  }
+  // `native`: YouTube's own text is still a different one worth showing.
+  return { ...res, native: !!reference };
+}
+
+const isRejected = (text, rejected) =>
+  rejected.some(r => clean(r) === clean(text) || sameLyrics(r, text) === true);
 
 async function fromLRCLIB(track) {
   if (!track.title) return null;
@@ -180,6 +224,8 @@ async function fromLRCCX(track) {
 
 function lrccxToLyrics(item) {
   if (!item) return null;
+  // Placeholder of the Chinese catalogues: "instrumental, please enjoy".
+  if (/纯音乐，请/.test(item.lrc || '')) return null;
   if (item.lrc_ttml) {
     const lines = parseTtml(item.lrc_ttml);
     if (lines.length) {
@@ -187,7 +233,11 @@ function lrccxToLyrics(item) {
     }
   }
   if (item.lrc) {
-    const lines = parseLrc(item.lrc);
+    // These files open with a title line and credits, timed like lyrics.
+    const name = clean(item.title);
+    const lines = parseLrc(item.lrc).filter((l, i) =>
+      !/^(?:(?:lyrics|composed|written|produced|arranged) by|作词|作曲|编曲|制作人|词|曲)\s*[:：]/i.test(l.text) &&
+      !(i === 0 && name && / - /.test(l.text) && clean(l.text).includes(name)));
     if (lines.length) return { synced: true, lines, source: 'lrccx' };
   }
   return null;
@@ -306,6 +356,8 @@ function titleParts(track) {
   const parts = raw
     .replace(/\(.*?\)|\[.*?\]/g, ' ')
     .split(/\s+[-–—]\s+|\s*[|｜]\s*/)
+    // Catalogue titles rarely carry the guest: "Starboy ft. Daft Punk".
+    .map(p => p.replace(/(\S)\s+(?:feat\.?|ft\.?|featuring)\s.*$/i, '$1'))
     .map(p => p.split(/\s+/).filter(w => {
       const t = clean(w);
       return t && !(TITLE_DECOR.has(t) && !['the', 'up', 'down', 'by', 'with'].includes(t));
@@ -432,6 +484,7 @@ function pickBest(list, track, toCandidate) {
     const cand = toCandidate(item);
     if (!cand.lyrics) continue;
     // YouTube's own lyrics for this exact video, when known, settle it.
+    if (track.rejected && isRejected(linesText(cand.lyrics), track.rejected)) continue;
     const same = track.reference && !cand.lyrics.instrumental ? sameLyrics(track.reference, linesText(cand.lyrics)) : null;
     if (same === false) continue;
     let j = judge(cand, track);
@@ -489,7 +542,22 @@ function sameLyrics(a, b) {
   return share >= 0.35 ? true : share < 0.12 ? false : null;
 }
 
+// Answers are reused for a few minutes: stepping through "wrong lyrics" asks
+// the same questions again, and LRCLIB only allows about one request a second.
+const answers = new Map(); // url -> {at, json}
+const ANSWER_TTL_MS = 5 * 60e3;
+
 async function fetchJson(url) {
+  const known = answers.get(url);
+  if (known && Date.now() - known.at < ANSWER_TTL_MS) return known.json;
+  const json = await requestJson(url, true);
+  answers.delete(url);
+  answers.set(url, { at: Date.now(), json });
+  if (answers.size > 40) answers.delete(answers.keys().next().value);
+  return json;
+}
+
+async function requestJson(url, mayRetry) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -498,10 +566,119 @@ async function fetchJson(url) {
       signal: ctrl.signal,
     });
     if (res.status === 404) return null;
+    if (res.status === 429 && mayRetry) {
+      const wait = Number(res.headers.get('retry-after')) || 1;
+      if (wait <= 3) {
+        await new Promise(r => setTimeout(r, wait * 1000 + 200));
+        return await requestJson(url, false);
+      }
+    }
     if (!res.ok) throw new Error(`http ${res.status}`);
     return await res.json();
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// ---- Publishing to LRCLIB ----
+// Anonymous, but every upload has to carry the answer to a proof-of-work
+// challenge: a nonce whose SHA-256 together with the prefix is below a target.
+async function publishLyrics(record) {
+  const post = async (path, headers, body) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      return await fetch(`${LRCLIB}/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: body && JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const res = await post('request-challenge', {});
+  if (!res.ok) throw new Error(`http ${res.status}`);
+  const { prefix, target } = await res.json();
+  const nonce = await solveChallenge(prefix, target);
+  const { trackName, artistName, albumName, duration, plainLyrics, syncedLyrics } = record;
+  const done = await post('publish', { 'X-Publish-Token': `${prefix}:${nonce}` },
+    { trackName, artistName, albumName, duration, plainLyrics, syncedLyrics });
+  if (done.status === 201 || done.ok) return { ok: true };
+  const err = await done.json().catch(() => null);
+  throw new Error((err && err.message) || `http ${done.status}`);
+}
+
+const SHA_K = new Int32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const SHA_H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+
+// SHA-256 of one 64-byte block given as big-endian words; result lands in `out`.
+// crypto.subtle is asynchronous per call, which is far too slow for millions.
+function sha256Block(w, out) {
+  for (let i = 16; i < 64; i++) {
+    const x = w[i - 15];
+    const y = w[i - 2];
+    const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+    const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+  }
+  let a = SHA_H[0] | 0, b = SHA_H[1] | 0, c = SHA_H[2] | 0, d = SHA_H[3] | 0;
+  let e = SHA_H[4] | 0, f = SHA_H[5] | 0, g = SHA_H[6] | 0, h = SHA_H[7] | 0;
+  for (let i = 0; i < 64; i++) {
+    const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const t1 = (h + s1 + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i]) | 0;
+    const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const t2 = (s0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0;
+    d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  out[0] = a + SHA_H[0]; out[1] = b + SHA_H[1]; out[2] = c + SHA_H[2]; out[3] = d + SHA_H[3];
+  out[4] = e + SHA_H[4]; out[5] = f + SHA_H[5]; out[6] = g + SHA_H[6]; out[7] = h + SHA_H[7];
+}
+
+async function solveChallenge(prefix, targetHex) {
+  const target = new Uint32Array((targetHex.match(/.{8}/g) || []).map(h => parseInt(h, 16)));
+  // One block holds 55 bytes of message: prefix plus up to 12 nonce digits.
+  if (target.length !== 8 || !/^[\x20-\x7e]{1,43}$/.test(prefix)) throw new Error('unknown challenge format');
+  const w = new Int32Array(64);
+  const out = new Uint32Array(8);
+  const putByte = (i, v) => { w[i >> 2] |= v << (24 - (i & 3) * 8); };
+  const deadline = Date.now() + 270e3; // a challenge expires after 5 minutes
+  let pause = Date.now() + 40;
+  let ping = 0;
+  for (let nonce = 0; ; nonce++) {
+    const digits = String(nonce);
+    const len = prefix.length + digits.length;
+    w.fill(0, 0, 16);
+    for (let i = 0; i < prefix.length; i++) putByte(i, prefix.charCodeAt(i));
+    for (let i = 0; i < digits.length; i++) putByte(prefix.length + i, digits.charCodeAt(i));
+    putByte(len, 0x80);
+    w[15] = len * 8;
+    sha256Block(w, out);
+    let i = 0;
+    while (i < 8 && out[i] === target[i]) i++;
+    if (i === 8 || out[i] < target[i]) return digits;
+    if ((nonce & 1023) === 0 && Date.now() > pause) {
+      if (Date.now() > deadline) throw new Error('challenge timed out');
+      // Let lyric lookups through, and keep the browser from putting the
+      // background page to sleep halfway.
+      if (Date.now() - ping > 5000) {
+        ping = Date.now();
+        browserAPI.runtime.getPlatformInfo().catch(() => {});
+      }
+      await new Promise(r => setTimeout(r, 0));
+      pause = Date.now() + 40;
+    }
   }
 }
 

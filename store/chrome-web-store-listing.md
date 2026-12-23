@@ -21,6 +21,10 @@ YTM Lyrics+ adds a focused, zero-configuration lyrics view to the YouTube Music 
 - Line-level synced lyrics; optional progressive fill on the active line.
 - Click a lyric line to seek to its timestamp.
 - Right-click a line to re-sync lyrics that are slightly off — the offset is remembered per song.
+- Nudge the timing by half a second, change the text size, copy the lyrics, or save them as an .lrc file.
+- Sync lyrics yourself for songs that have none, and optionally share them on LRCLIB.
+- Translation under each line, done on your device by Chrome's built-in translator.
+- One click to try another match when the lyrics belong to a different song.
 - Automatic timing correction for music videos (intro/outro differences vs. the song version).
 - Fullscreen lyrics mode with an auto-hiding cursor.
 - Offline-capable: fetched lyrics are cached locally, so replayed songs load instantly.
@@ -30,7 +34,7 @@ YTM Lyrics+ adds a focused, zero-configuration lyrics view to the YouTube Music 
 
 Open a track in YouTube Music — lyrics appear on their own. On regular YouTube (`youtube.com`), a lyrics view docks inside the player next to music videos (toggleable from the extension popup). YouTube support is best-effort — YouTube Music is recommended for the most accurate sync and coverage. YTM Lyrics+ runs only on `music.youtube.com` and `www.youtube.com` and does not require a separate account.
 
-**Privacy:** To find lyrics, the extension sends the current track title and artist to LRCLIB and lrc.cx. It also sends the album name and duration when available. Playback position stays in your browser. Lyrics, sync offsets, and popup preferences are stored locally on your device. The extension does not sell this information, use it for ads, or store it on its own server. Read the full privacy policy at the URL provided in the Store listing.
+**Privacy:** To find lyrics, the extension sends the current track title and artist to LRCLIB and lrc.cx. It also sends the album name and duration when available. Lyrics you sync yourself are sent to LRCLIB only if you press Publish. Playback position stays in your browser. Lyrics, sync offsets, and popup preferences are stored locally on your device. The extension does not sell this information, use it for ads, or store it on its own server. Read the full privacy policy at the URL provided in the Store listing.
 
 ## Store privacy disclosure notes
 
@@ -38,6 +42,7 @@ Open a track in YouTube Music — lyrics appear on their own. On regular YouTube
 - Explain that these details are transmitted to LRCLIB and lrc.cx over HTTPS solely to retrieve lyrics.
 - Do not describe the data as never shared: LRCLIB and lrc.cx receive the lookup request.
 - Playback position is used locally for line synchronization and is not transmitted.
+- User-generated content: lyrics the user syncs are uploaded to LRCLIB (public) only after an explicit Publish action.
 - Declare local storage usage: fetched lyrics and per-song sync offsets are cached in `chrome.storage.local` on the user's device; nothing is sent to a developer-operated server.
 - Confirm the developer contact displayed in the Store listing matches the Contact section of the privacy policy.
 
@@ -45,7 +50,7 @@ Open a track in YouTube Music — lyrics appear on their own. On regular YouTube
 
 ### `host_permissions`: `https://lrclib.net/*` and `https://api.lrc.cx/*`
 
-The background service worker makes HTTPS requests to LRCLIB’s `/api/get` endpoint and, if there is no exact match, `/api/search`. At the same time it queries lrc.cx’s `/jsonapi` endpoint, which can return word-timed lyrics and is used when LRCLIB has no match. Lookups run when lyrics are shown or, with auto-open enabled (the default), when a song starts on YouTube Music. Both requests send the current track title and artist, with album name and duration when available, solely to retrieve lyrics. The extension does not contact other API hosts.
+The background service worker makes HTTPS requests to LRCLIB’s `/api/get` endpoint and, if there is no exact match, `/api/search`. At the same time it queries lrc.cx’s `/jsonapi` endpoint, which can return word-timed lyrics and is used when LRCLIB has no match. Lookups run when lyrics are shown or, with auto-open enabled (the default), when a song starts on YouTube Music. Both requests send the current track title and artist, with album name and duration when available, solely to retrieve lyrics. The next song in the YouTube Music queue is looked up the same way while the current one plays. When the user publishes lyrics they synced themselves, the worker sends them to LRCLIB’s `/api/request-challenge` and `/api/publish` endpoints. The extension does not contact other API hosts.
 
 ### `permissions`: `storage`
 

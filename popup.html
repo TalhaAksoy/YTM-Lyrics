@@ -79,6 +79,12 @@
     .sw input:checked + i { background: #ff5475; }
     .sw input:checked + i::after { transform: translateX(16px); }
     .sw input:focus-visible + i { outline: 2px solid #ff8da2; outline-offset: 2px; }
+    .sizes { margin-top: 6px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.08); }
+    .sizes h2 { font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+    .sizes label { display: flex; align-items: center; gap: 10px; padding: 4px 0; font-size: 12px; color: rgba(255, 255, 255, 0.7); }
+    .sizes label span { width: 98px; }
+    .sizes input { flex: 1; min-width: 0; accent-color: #ff5475; }
+    .sizes output { width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
     .foot {
       margin-top: 14px;
       padding-top: 10px;
@@ -120,6 +126,12 @@
     <span class="sw"><input id="yt" type="checkbox"><i></i></span>
   </label>
 
+  <div class="sizes">
+    <h2>Text size</h2>
+    <label><span>Lyrics panel</span><input id="sizePanel" type="range" min="60" max="200" step="10"><output></output></label>
+    <label><span>Fullscreen</span><input id="sizeFs" type="range" min="60" max="200" step="10"><output></output></label>
+    <label><span>Floating window</span><input id="sizePip" type="range" min="60" max="200" step="10"><output></output></label>
+  </div>
   <div class="foot">Changes apply instantly on open YouTube & YouTube Music tabs.</div>
   <script src="popup.js"></script>
 </body>

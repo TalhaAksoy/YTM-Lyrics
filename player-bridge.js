@@ -19,6 +19,20 @@
 
   let player = null;
   let video = null;
+  let nextId = ''; // refreshed once a second, not on every media event
+
+  // The song queued up after the current one. The queue keeps a hidden twin for
+  // songs that also exist as a video; skip those.
+  function nextInQueue(currentId) {
+    const items = [...document.querySelectorAll('ytmusic-player-queue ytmusic-player-queue-item')].filter(el => {
+      const wrap = el.closest('ytmusic-playlist-panel-video-wrapper-renderer');
+      for (let n = el; n && n !== wrap && wrap; n = n.parentElement) if (n.hidden || n.style.display === 'none') return false;
+      return true;
+    });
+    const at = items.findIndex(el => el.hasAttribute('selected'));
+    const idOf = el => (el && el.data && el.data.videoId) || '';
+    return at >= 0 && idOf(items[at]) === currentId ? idOf(items[at + 1]) : '';
+  }
 
   function emit() {
     const p = player;
@@ -57,6 +71,7 @@
           category: (micro && micro.category) || '',
           mvType: (resp && resp.videoDetails && resp.videoDetails.musicVideoType) || '',
           ad: !!adShowing,
+          nextId,
           t: Date.now(),
         }),
       }));
@@ -88,6 +103,12 @@
     // persists — attachVideo no-ops on an unchanged element, so run it
     // unconditionally or event-driven emits die with the old element.
     attachVideo();
+    try {
+      const d = player && player.getVideoData && player.getVideoData();
+      nextId = d ? nextInQueue(d.video_id) : '';
+    } catch {
+      nextId = '';
+    }
     emit();
   }
 

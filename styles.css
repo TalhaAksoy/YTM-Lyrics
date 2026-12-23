@@ -2,7 +2,7 @@ ytmusic-tab-renderer.ytml-plus-host {
   position: relative !important;
 }
 
-ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump):not(#ytml-plus-fs):not(#ytml-plus-sync):not(#ytml-plus-toast):not(#ytml-plus-find):not(#ytml-plus-pip):not(#ytml-plus-nsync):not(#ytml-find):not(#ytml-bar):not(.ytml-status) {
+ytmusic-tab-renderer.ytml-plus-host > *:not([id^="ytml-"]):not(.ytml-status) {
   display: none !important;
 }
 
@@ -56,6 +56,23 @@ ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump
   display: none;
 }
 
+/* The YT card is a narrow strip of the player: smaller buttons keep the whole
+   row inside it. */
+#ytml-ytpanel #ytml-bar {
+  gap: 2px;
+  padding: 8px 6px;
+}
+
+#ytml-ytpanel #ytml-bar > button {
+  width: 27px;
+  height: 27px;
+}
+
+#ytml-ytpanel #ytml-bar svg {
+  width: 15px;
+  height: 15px;
+}
+
 /* The YT card's close button sits last — rightmost of the action cluster. */
 #ytml-bar > #ytml-ytclose {
   order: 99;
@@ -103,7 +120,7 @@ ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump
 }
 
 #ytml-plus-root .ytml-line {
-  font-size: 25px;
+  font-size: calc(25px * var(--ytml-fz, 1));
   font-weight: 700;
   letter-spacing: -0.015em;
   line-height: 1.24;
@@ -177,49 +194,63 @@ ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump
 }
 
 /* ---- youtube.com watch page: in-player split view ---- */
-/* The lyrics card lives inside #movie_player's right slice, ending just above
-   the seekbar/control row. `.ytml-split` GPU-scales the video into the left
-   share. Page layout and YouTube's own chrome stay untouched. */
+/* The lyrics card is a full-height column on the right of #movie_player; the
+   video is GPU-scaled into what is left. YouTube's control row stays
+   full-width and lies on top of the column's empty foot (76px). */
+#movie_player.ytml-split:not(.ytp-mini) {
+  --ytml-pw: max(150px, var(--ytml-lyrics-f, 0.2) * 100%);
+  /* transparent by default — the page would show around the smaller video */
+  background: #000 !important;
+}
+
 #ytml-ytpanel {
   position: absolute;
   top: 0;
   right: 0;
-  bottom: 76px; /* above the seekbar + control row — YouTube's chrome stays untouched */
-  width: calc(var(--ytml-lyrics-f, 0.2) * 100%);
-  min-width: 150px;
+  bottom: 0;
+  width: var(--ytml-pw);
   z-index: 40;
-  background: rgba(8, 8, 8, 0.92);
+  background: #0a0a0a;
   border-left: 1px solid rgba(255, 255, 255, 0.12);
+  box-sizing: border-box;
   overflow: visible;
 }
 
 /* The video box is never touched — resizing YouTube's MSE-driven <video>
-   breaks its paint. A pure GPU transform scales it into the left share:
-   same pixels, same box, no layout, no repaint risk. */
+   breaks its paint. YouTube centres it in the player, so half the column's
+   width to the left centres it in the remaining space, and a scale around its
+   own middle fits it there (--ytml-vs: see fitYtVideo). */
+#movie_player.ytml-split:not(.ytp-mini) .html5-video-container {
+  transform: translateX(calc(var(--ytml-pw) / -2)) !important;
+}
+
 #movie_player.ytml-split:not(.ytp-mini) .html5-video-container video.html5-main-video {
-  transform: scale(calc(1 - var(--ytml-lyrics-f, 0.2))) !important;
-  transform-origin: left center !important;
+  transform: scale(var(--ytml-vs, calc(1 - var(--ytml-lyrics-f, 0.2)))) !important;
+  transform-origin: center !important;
 }
 
-/* Only the top chrome is pulled left so its buttons stay reachable — it is
-   pure layout, no JS measurement. chrome-bottom/seekbar are left alone: their
-   scrubber math is computed from the full player width and desyncs if shrunk. */
+/* Everything YouTube lays over the picture ends where the column starts:
+   title row, top-right buttons and fullscreen quick actions, channel
+   watermark, captions. chrome-bottom/seekbar are left alone: their scrubber
+   math is computed from the full player width and desyncs if shrunk. */
 #movie_player.ytml-split:not(.ytp-mini) .ytp-chrome-top {
-  width: calc((1 - var(--ytml-lyrics-f, 0.2)) * 100%) !important;
+  width: calc(100% - var(--ytml-pw) - 24px) !important;
 }
 
-/* YouTube's top-right buttons (cards, watch later, …) sit in their own layer
-   above the panel and swallow clicks on the lyrics bar whenever the controls
-   are showing — end that layer where the panel starts. */
-#movie_player.ytml-split:not(.ytp-mini) .ytp-overlay-top-right {
-  right: calc(max(150px, var(--ytml-lyrics-f, 0.2) * 100%) + 12px) !important;
+#movie_player.ytml-split:not(.ytp-mini) .ytp-overlays-container,
+#movie_player.ytml-split:not(.ytp-mini) .ytp-player-content {
+  right: calc(var(--ytml-pw) + 12px) !important;
 }
 
-/* Same for the full-width top gradient: it is a separate layer sitting over
-   the panel's top strip — shrink it and make it click-transparent so the
-   lyrics bar underneath stays clickable. */
+#movie_player.ytml-split:not(.ytp-mini) .ytp-caption-window-container {
+  width: calc(100% - var(--ytml-pw)) !important;
+}
+
+/* The full-width top gradient is a separate layer over the column's top
+   strip — shrink it and make it click-transparent so the lyrics bar
+   underneath stays clickable. */
 #movie_player.ytml-split:not(.ytp-mini) .ytp-gradient-top {
-  width: calc((1 - var(--ytml-lyrics-f, 0.2)) * 100%) !important;
+  width: calc(100% - var(--ytml-pw)) !important;
   pointer-events: none !important;
 }
 
@@ -233,7 +264,11 @@ ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump
 }
 
 #ytml-ytpanel #ytml-plus-root {
-  height: 100% !important;
+  height: calc(100% - 76px) !important;
+}
+
+#ytml-ytpanel #ytml-tap {
+  bottom: 76px;
 }
 
 #ytml-ytgrip {
@@ -299,7 +334,7 @@ body.ytml-colresize iframe {
 }
 
 #ytml-ytpanel #ytml-plus-root .ytml-line {
-  font-size: 20px;
+  font-size: calc(20px * var(--ytml-fz, 1));
 }
 
 /* In-player lyrics toggle (sits in .ytp-right-controls next to cc) */
@@ -322,7 +357,7 @@ html.ytml-nofill #ytml-plus-root .ytml-line.ytml-active .ytml-w {
 }
 
 #ytml-plus-root .ytml-line.ytml-bg {
-  font-size: 0.72em;
+  font-size: calc(0.72em * var(--ytml-fz, 1));
   padding: 0.28em 0;
 }
 
@@ -330,7 +365,7 @@ html.ytml-nofill #ytml-plus-root .ytml-line.ytml-active .ytml-w {
   cursor: default;
   user-select: text;
   color: rgba(255, 255, 255, 0.85);
-  font-size: 20px;
+  font-size: calc(20px * var(--ytml-fz, 1));
   font-weight: 500;
   letter-spacing: 0;
   line-height: 1.5;
@@ -480,6 +515,7 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
   background: rgba(55, 55, 55, 0.9);
 }
 
+#ytml-plus-more,
 #ytml-plus-find,
 #ytml-plus-pip,
 #ytml-plus-nsync {
@@ -505,10 +541,12 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
   transition: opacity 0.2s ease, transform 0.2s ease, background 0.2s ease;
 }
 
+#ytml-plus-more { right: 186px; }
 #ytml-plus-find { right: 144px; }
 #ytml-plus-pip { right: 102px; }
 #ytml-plus-nsync { right: 60px; }
 
+#ytml-plus-more.ytml-visible,
 #ytml-plus-find.ytml-visible,
 #ytml-plus-pip.ytml-visible,
 #ytml-plus-nsync.ytml-visible {
@@ -517,6 +555,7 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
   pointer-events: auto;
 }
 
+#ytml-plus-more:hover,
 #ytml-plus-find:hover,
 #ytml-plus-pip:hover,
 #ytml-plus-nsync:hover {
@@ -637,6 +676,244 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
   text-align: center;
 }
 
+/* Translation under a line. Its own colour: the active line paints its text
+   through a clipped background. */
+#ytml-plus-root .ytml-tr {
+  margin-top: 0.15em;
+  font-size: 0.62em;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.4);
+  text-shadow: none;
+}
+
+#ytml-plus-root .ytml-active .ytml-tr {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+/* Instrumental break: a dim note that counts down while it lasts. */
+#ytml-plus-root .ytml-wait {
+  padding: 0.35em 0;
+  font-size: calc(20px * var(--ytml-fz, 1));
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.2);
+  transition: color 0.28s ease;
+}
+
+#ytml-plus-root .ytml-wait.ytml-waiting {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+#ytml-plus-root .ytml-wait-n {
+  margin-left: 0.5em;
+  font-size: 0.8em;
+  font-variant-numeric: tabular-nums;
+}
+
+.ytml-btn {
+  flex: none;
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font: 600 12px Roboto, "Segoe UI", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.ytml-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.ytml-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ytml-btn[hidden],
+.ytml-menu-item[hidden] {
+  display: none;
+}
+
+.ytml-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+#ytml-menu {
+  position: absolute;
+  top: 50px;
+  right: 10px;
+  z-index: 30;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 268px;
+  max-height: calc(100% - 60px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(14, 14, 20, 0.97);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.6);
+  color: #fff;
+  color-scheme: dark;
+  font: 500 13px Roboto, "Segoe UI", Arial, sans-serif;
+  text-align: left;
+}
+
+#ytml-menu.ytml-visible {
+  display: flex;
+}
+
+.ytml-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+}
+
+.ytml-menu-row > span {
+  flex: 1;
+}
+
+.ytml-menu-row .ytml-btn {
+  min-width: 46px;
+  padding: 6px 4px;
+}
+
+.ytml-menu-row select {
+  max-width: 150px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: #33333a;
+  color: #fff;
+  font: inherit;
+}
+
+.ytml-menu-item {
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #fff;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ytml-menu-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ytml-menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+#ytml-tap {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  background: #0d0d10;
+  color: #fff;
+  color-scheme: dark;
+  font: 500 13px/1.45 Roboto, "Segoe UI", Arial, sans-serif;
+  text-align: left;
+}
+
+#ytml-tap p {
+  margin: 0;
+}
+
+#ytml-tap .ytml-dim {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+#ytml-tap .ytml-actions {
+  margin-top: 0;
+}
+
+.ytml-tap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 15px;
+}
+
+#ytml-tap textarea,
+#ytml-tap input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
+  font: 400 14px/1.5 Roboto, "Segoe UI", Arial, sans-serif;
+}
+
+#ytml-tap textarea {
+  flex: 1;
+  min-height: 120px;
+  resize: none;
+}
+
+.ytml-tap-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ytml-tap-list {
+  position: relative;
+  flex: 1;
+  min-height: 90px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  font-size: 18px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.ytml-tap-list > div {
+  padding: 6px 0;
+}
+
+.ytml-tap-list > .ytml-tapped {
+  color: rgba(255, 255, 255, 0.22);
+}
+
+.ytml-tap-list > .ytml-next {
+  color: #fff;
+  font-size: 23px;
+}
+
+.ytml-tap-hit {
+  flex: 1 1 100%;
+  padding: 14px;
+  background: #ff5475;
+  font-size: 15px;
+  touch-action: manipulation;
+}
+
+.ytml-tap-hit:hover {
+  background: #ff6d89;
+}
+
 #ytml-plus-sync {
   position: absolute;
   left: 18px;
@@ -672,7 +949,7 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
   position: absolute;
   left: 50%;
   bottom: 64px;
-  z-index: 11;
+  z-index: 41;
   transform: translateX(-50%) translateY(6px);
   padding: 8px 16px;
   border-radius: 999px;
@@ -688,6 +965,15 @@ ytmusic-tab-renderer.ytml-plus-host > .ytml-status,
 #ytml-plus-toast.ytml-visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+#ytml-ytpanel #ytml-plus-jump,
+#ytml-ytpanel #ytml-plus-sync {
+  bottom: 84px;
+}
+
+#ytml-ytpanel #ytml-plus-toast {
+  bottom: 124px;
 }
 
 body.ytml-fs {
@@ -774,7 +1060,7 @@ body.ytml-fs #ytml-plus-root {
 }
 
 body.ytml-fs #ytml-plus-root .ytml-line {
-  font-size: clamp(24px, 3.2vw, 42px);
+  font-size: calc(clamp(24px, 3.2vw, 42px) * var(--ytml-fz, 1));
 }
 
 #ytml-fs-bar {
@@ -872,6 +1158,7 @@ body.ytml-fs.ytml-idlecur #ytml-fs-bar {
 
 body.ytml-fs #ytml-plus-jump,
 body.ytml-fs #ytml-plus-fs,
+body.ytml-fs #ytml-plus-more,
 body.ytml-fs #ytml-plus-find,
 body.ytml-fs #ytml-plus-pip,
 body.ytml-fs #ytml-plus-nsync,
@@ -881,7 +1168,8 @@ body.ytml-fs #ytml-plus-toast {
   z-index: 2147483001;
 }
 
-body.ytml-fs #ytml-find {
+body.ytml-fs #ytml-find,
+body.ytml-fs #ytml-menu {
   position: fixed;
   top: 84px;
   right: 24px;
@@ -895,6 +1183,7 @@ body.ytml-fs.ytml-idlecur * {
 
 body.ytml-fs.ytml-idlecur #ytml-plus-jump,
 body.ytml-fs.ytml-idlecur #ytml-plus-fs,
+body.ytml-fs.ytml-idlecur #ytml-plus-more,
 body.ytml-fs.ytml-idlecur #ytml-plus-find,
 body.ytml-fs.ytml-idlecur #ytml-plus-pip,
 body.ytml-fs.ytml-idlecur #ytml-plus-nsync,

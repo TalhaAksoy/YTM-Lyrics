@@ -15,7 +15,8 @@
   const STORE_LYRICS = 'ytmlCacheV5'; // {key: {data, ts, sig, manual}} — bumped: v4 may hold wrong-song matches
   const STORE_OFFSETS = 'ytmlOffsets'; // {key: seconds}
   const STORE_NOSYNC = 'ytmlNosync'; // {key: true} — per-song "show lyrics statically"
-  const STORE_PREFS = 'ytmlPrefs'; // {fill, autoOpen, yt}
+  const STORE_PREFS = 'ytmlPrefs'; // see `prefs`
+  const STORE_OWN = 'ytmlOwn'; // {key: {data, ts, off}} — lyrics the user synced; never expire
   const STORE_CAP = 250;
   const TTL_LYRICS = 30 * 24 * 3600e3;
   const TTL_NONE = 3 * 24 * 3600e3;
@@ -23,6 +24,11 @@
   const MAX_REQUERIES = 2; // repeat lookups per song when better metadata shows up
   const META_WAIT_MS = 1200; // how long a lookup waits for YouTube's own track metadata
   const AUTOOPEN_ONCE = true;
+  const PREFETCH_AFTER_MS = 5000; // skipping through the queue should not look every song up
+  const NUDGE_S = 0.5;
+  const WAIT_MIN_S = 5; // shortest instrumental break worth counting down
+  const SIZE_MIN = 60;
+  const SIZE_MAX = 200;
 
   const LYRICS_LABELS = [
     'lyrics', 'şarkı sözleri', 'sarki sozleri', 'sözler', 'letras', 'letra',
@@ -75,6 +81,13 @@
   let ytProbeKey = null; // last track.key we asked the sniffer to probe for segMap
   let wantLineAnim = false; // arm the line-stagger animation only per track
   let animTimer = null;
+  let moreBtn = null; // opens the "more actions" menu
+  let menuEl = null;
+  let tapEl = null; // tap-to-sync editor overlay
+  let tap = null; // its state, see openTap()
+  let waits = []; // instrumental breaks of the rendered lyrics: {el, row, from, to}
+  let curWait = null;
+  let trRun = 0; // bumped to abandon a translation in progress
   let barEl = null; // header row hosting find/pip/fullscreen (+ YT close)
   let ytCloseBtn = null; // youtube.com card's × button
   let searchBtn = null; // manual lyrics search toggle
@@ -112,7 +125,18 @@
   const checked = new Set(); // keys whose match was compared with YouTube's own lyrics
   const offsets = new Map(); // key -> seconds
   const nosync = new Set(); // track.key set — synced lyrics rendered as static text
-  const prefs = { fill: false, autoOpen: true, yt: true };
+  const own = new Map(); // key -> {data, ts, off} — see STORE_OWN
+  const rejects = new Map(); // key -> results the user turned down
+  const drafts = new Map(); // key -> {text, lines, stamps} of an unfinished sync
+  const prefetched = new Set(); // videoIds looked up ahead of time
+  const missed = new Map(); // key -> metadata signature the providers had nothing for
+  const trCache = new Map(); // `${language}\n${line}` -> translation
+  const translators = new Map(); // `${from}>${to}` -> Promise<Translator>, shared while it downloads
+  const prefs = {
+    fill: false, autoOpen: true, yt: true,
+    sizePanel: 100, sizeFs: 100, sizePip: 100, // text size in percent, per view
+    translate: '', // target language code, '' = off
+  };
   let playerSnap = null; // latest MAIN-world player snapshot (videoId/title/artist/duration)
   let currentMeta = null; // sniffed Innertube metadata for the playing videoId
   let lastResult = null; // last applied lyrics result (pre-segmap transform)
@@ -170,7 +194,11 @@
         }
         schedule();
       }
+      const moved = playerSnap && playerSnap.videoId !== d.videoId && !d.ad;
       playerSnap = d;
+      // Looked up ahead of time: no reason to wait for the debounce.
+      const ready = cache.get(`v:${d.videoId}`);
+      if (moved && ready && ready !== 'pending') setTimeout(update, 0);
     }
   });
 
@@ -185,7 +213,7 @@
         // segMap may arrive after lyrics rendered — re-apply with corrected
         // times, but only if the applied result AND the live track key both
         // belong to this video (trackKey lags the snap across transitions).
-        if (trackKey === `v:${d.meta.id}` && appliedKey === trackKey && !segMapApplied && lastResult && lastResult.synced && d.meta.isVideo && d.meta.segMap && d.meta.segMap.length) {
+        if (trackKey === `v:${d.meta.id}` && appliedKey === trackKey && !segMapApplied && lastResult && lastResult.synced && lastResult.source !== 'user' && d.meta.isVideo && d.meta.segMap && d.meta.segMap.length) {
           applyResult(lastResult);
         }
       }
@@ -506,6 +534,7 @@
     }
     if (toastEl) toastEl.classList.remove('ytml-visible');
     if (findEl) findEl.classList.remove('ytml-visible');
+    closeMenu();
     if (jumpBtn) jumpBtn.classList.remove('ytml-visible');
   }
 
@@ -554,6 +583,18 @@
     return !!(h && h.dataset.ytmlForced === '1' && isHeaderSelected(h));
   }
 
+  function lyricsTabSelected() {
+    const h = findLyricsHeader();
+    return !!(h && isHeaderSelected(h));
+  }
+
+  // Does YouTube Music itself show lyrics text in the tab right now?
+  function nativeShelfHasText() {
+    const page = getPage();
+    const shelf = page && page.querySelector(SEL.shelf);
+    return !!(shelf && shelf.textContent.trim().length > 20);
+  }
+
   function manualSelectLyrics(h) {
     const tabs = h.closest(SEL.tabs);
     const all = tabs ? [...tabs.querySelectorAll(SEL.tab)] : [h];
@@ -578,6 +619,25 @@
     const f = Number(localStorage.getItem(YT_SPLIT_KEY));
     return f >= 0.14 && f <= 0.45 ? f : 0.2;
   }
+
+  // Scale for the video to fill what the lyrics column leaves free. Its box
+  // differs per mode and aspect ratio (pillarboxed in theater mode, 4:3
+  // uploads, …), which CSS alone cannot see.
+  let ytFitted = null; // the <video> being watched
+  const ytFit = new ResizeObserver(fitYtVideo);
+  function fitYtVideo() {
+    const mp = ytPanelEl && ytPanelEl.parentNode;
+    const v = mp && mp.querySelector('video.html5-main-video');
+    if (!v) return;
+    if (v !== ytFitted) {
+      ytFit.disconnect();
+      ytFitted = v;
+      for (const el of [mp, v, ytPanelEl]) ytFit.observe(el);
+    }
+    const room = mp.clientWidth - ytPanelEl.offsetWidth;
+    if (v.offsetWidth > 0 && room > 0) mp.style.setProperty('--ytml-vs', Math.min(1, room / v.offsetWidth).toFixed(4));
+  }
+
   function getYtPanel() {
     if (location.pathname !== '/watch') return null;
     const mp = document.getElementById('movie_player') ||
@@ -638,6 +698,7 @@
     }
     mp.classList.add('ytml-split');
     mp.style.setProperty('--ytml-lyrics-f', ytSplitFrac().toFixed(3));
+    fitYtVideo();
     return ytPanelEl;
   }
 
@@ -712,6 +773,7 @@
       if (dispSynced() && activeIdx >= 0) {
         requestAnimationFrame(() => scrollToActive(activeIdx, 'auto'));
       }
+      applyTextSize();
     } else {
       if (fsWrap) fsWrap.remove();
       if (root && root.isConnected) root.remove();
@@ -737,8 +799,14 @@
       findEl.classList.remove('ytml-visible');
       if (findEl.isConnected) findEl.remove();
     }
+    if (moreBtn && moreBtn.isConnected) moreBtn.remove();
+    closeMenu();
+    if (menuEl) menuEl.remove();
+    closeTap();
     if (syncChip && syncChip.isConnected) syncChip.remove();
     if (toastEl && toastEl.isConnected) toastEl.remove();
+    ytFit.disconnect();
+    ytFitted = null;
     if (ytPanelEl && ytPanelEl.isConnected) ytPanelEl.remove();
     ytPanelEl = null;
     // The card's × lives inside barEl once attached — it is recreated per
@@ -750,6 +818,7 @@
     for (const el of document.querySelectorAll('.ytml-split')) {
       el.classList.remove('ytml-split');
       el.style.removeProperty('--ytml-lyrics-f');
+      el.style.removeProperty('--ytml-vs');
     }
     if (panel) panel.classList.remove(HOST_CLASS);
     panel = null;
@@ -795,6 +864,7 @@
         ? measuredHeight
         : Math.max(280, vh - 240);
     root.style.height = h + 'px';
+    applyTextSize();
     appliedKey = null;
   }
 
@@ -807,6 +877,7 @@
     ensureFindButton();
     ensurePipButton();
     ensureNsyncButton();
+    ensureMoreButton();
     ensureSyncChip();
     ensureToast();
   }
@@ -835,10 +906,10 @@
     const parent = controlsParent();
     if (!parent) return;
     const bar = barParent();
-    for (const el of [fsBtn, searchBtn, pipBtn, nsyncBtn]) {
+    for (const el of [fsBtn, searchBtn, pipBtn, nsyncBtn, moreBtn]) {
       if (el && bar && el.parentNode !== bar) bar.appendChild(el);
     }
-    for (const el of [jumpBtn, syncChip, toastEl, findEl]) {
+    for (const el of [jumpBtn, syncChip, toastEl, findEl, menuEl, tap && tapEl]) {
       if (el && el.parentNode !== parent) parent.appendChild(el);
     }
   }
@@ -934,7 +1005,7 @@
       fsBtn.type = 'button';
       fsBtn.innerHTML = ICON_FS;
       fsBtn.setAttribute('aria-label', 'Toggle fullscreen lyrics');
-      fsBtn.title = 'Fullscreen lyrics';
+      fsBtn.title = 'Fullscreen lyrics (Alt+L)';
       fsBtn.addEventListener('click', () => (fullscreen ? exitFullscreen() : enterFullscreen()));
     }
     const bar = barParent();
@@ -950,7 +1021,7 @@
       searchBtn.id = 'ytml-plus-find';
       searchBtn.type = 'button';
       searchBtn.innerHTML = ICON_SEARCH;
-      searchBtn.title = 'Search lyrics manually';
+      searchBtn.title = 'Search lyrics manually (Alt+S)';
       searchBtn.setAttribute('aria-label', 'Search lyrics manually');
       searchBtn.classList.add('ytml-visible');
       searchBtn.addEventListener('click', toggleFind);
@@ -970,6 +1041,7 @@
     findTitle.value = curTitle;
     findArtist.value = curArtist;
     findList.innerHTML = '';
+    closeMenu();
     placeControls();
     findEl.classList.add('ytml-visible');
     findTitle.focus();
@@ -977,7 +1049,9 @@
   }
 
   function closeFind() {
-    if (findEl) findEl.classList.remove('ytml-visible');
+    if (!findEl) return;
+    if (findEl.contains(document.activeElement)) document.activeElement.blur();
+    findEl.classList.remove('ytml-visible');
   }
 
   function buildFind() {
@@ -1076,18 +1150,718 @@
     // apply it to the panel if that song is still the one playing.
     const key = findKey || trackKey;
     if (!it.res || !key) return;
-    cache.set(key, it.res);
+    rejects.delete(key);
+    toast(adoptLyrics(key, it.res)
+      ? `Lyrics: ${it.title} — ${it.artist}`
+      : `Saved lyrics for ${it.title} — ${it.artist}`);
+  }
+
+  // Make `res` this song's lyrics from now on, by the user's choice. Returns
+  // whether that song is the one playing.
+  function adoptLyrics(key, res) {
+    cache.set(key, res);
     settled.add(key); // a lookup still in flight must not replace the pick
     manual.add(key);
-    persistLyrics(key, it.res);
-    const liveKey = playerSnap && playerSnap.videoId ? `v:${playerSnap.videoId}` : trackKey;
-    if (key === liveKey) {
-      appliedKey = key;
-      applyResult(it.res);
-      toast(`Lyrics: ${it.title} — ${it.artist}`);
+    // Timing tweaks belonged to the lyrics being replaced.
+    if (offsets.delete(key)) persistOffsets();
+    if (nosync.delete(key)) persistNosync();
+    if (key === trackKey) currentOffset = 0;
+    if (res.source === 'user') {
+      own.set(key, { data: res, ts: Date.now() });
+      persistOwn(key);
     } else {
-      toast(`Saved lyrics for ${it.title} — ${it.artist}`);
+      if (own.has(key) && !own.get(key).off) {
+        own.get(key).off = true; // kept, so the menu can bring it back
+        persistOwn(key);
+      }
+      persistLyrics(key, res);
     }
+    const liveKey = playerSnap && playerSnap.videoId ? `v:${playerSnap.videoId}` : trackKey;
+    if (key !== liveKey) return false;
+    if (root && root.isConnected && trackKey === key) {
+      appliedKey = key;
+      applyResult(res);
+    } else {
+      appliedKey = null;
+      schedule();
+    }
+    return true;
+  }
+
+  // ---- "More" menu ----
+  function ensureMoreButton() {
+    if (!moreBtn) {
+      moreBtn = document.createElement('button');
+      moreBtn.id = 'ytml-plus-more';
+      moreBtn.type = 'button';
+      moreBtn.innerHTML = ICON_MORE;
+      moreBtn.title = 'More: timing, text size, translation, sync, export';
+      moreBtn.setAttribute('aria-label', 'More lyrics actions');
+      moreBtn.setAttribute('aria-expanded', 'false');
+      moreBtn.classList.add('ytml-visible');
+      moreBtn.addEventListener('click', toggleMenu);
+    }
+    const bar = barParent();
+    if (bar) bar.appendChild(moreBtn);
+  }
+
+  const menuOpen = () => !!(menuEl && menuEl.classList.contains('ytml-visible'));
+
+  function toggleMenu() {
+    if (menuOpen()) {
+      closeMenu();
+      return;
+    }
+    if (!menuEl) buildMenu();
+    closeFind();
+    placeControls();
+    menuEl.classList.add('ytml-visible');
+    moreBtn.setAttribute('aria-expanded', 'true');
+    updateMenu();
+  }
+
+  function closeMenu() {
+    if (!menuOpen()) return;
+    menuEl.classList.remove('ytml-visible');
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  const menu = {}; // controls whose state updateMenu() refreshes
+
+  function buildMenu() {
+    menuEl = document.createElement('div');
+    menuEl.id = 'ytml-menu';
+    menuEl.setAttribute('role', 'group');
+    menuEl.setAttribute('aria-label', 'Lyrics actions');
+    const stepper = (label, down, value, up) => {
+      const row = document.createElement('div');
+      row.className = 'ytml-menu-row';
+      const name = document.createElement('span');
+      name.textContent = label;
+      row.append(name, down, value, up);
+      return row;
+    };
+
+    menu.earlier = mkButton('−0.5s', () => nudge(-NUDGE_S), 'Show lyrics earlier (Alt+,)');
+    menu.offset = mkButton('0.0s', () => setOffset(0, true), 'Reset timing');
+    menu.later = mkButton('+0.5s', () => nudge(NUDGE_S), 'Show lyrics later (Alt+.)');
+    const resize = by => savePrefsAndSize({ [sizePref()]: by ? clampSize(prefs[sizePref()] + by) : 100 });
+    menu.smaller = mkButton('A−', () => resize(-10), 'Smaller text');
+    menu.size = mkButton('100%', () => resize(0), 'Reset text size');
+    menu.bigger = mkButton('A+', () => resize(10), 'Bigger text');
+    menuEl.append(
+      stepper('Timing', menu.earlier, menu.offset, menu.later),
+      stepper('Text size', menu.smaller, menu.size, menu.bigger),
+    );
+
+    if (CAN_TRANSLATE) {
+      const row = document.createElement('label');
+      row.className = 'ytml-menu-row';
+      const name = document.createElement('span');
+      name.textContent = 'Translate';
+      menu.lang = document.createElement('select');
+      menu.lang.append(new Option('Off', ''), ...trLanguages().map(c => new Option(langName(c), c)));
+      menu.lang.addEventListener('change', () => {
+        savePrefs({ translate: menu.lang.value });
+        translateLyrics(true);
+      });
+      row.append(name, menu.lang);
+      menuEl.appendChild(row);
+    }
+
+    const item = (label, cb) => {
+      const b = mkButton(label, cb);
+      b.className = 'ytml-menu-item';
+      menuEl.appendChild(b);
+      return b;
+    };
+    menu.other = item('Wrong lyrics — try another match', nextMatch);
+    menu.useOwn = item('Use my synced lyrics', () => {
+      const mine = own.get(trackKey);
+      closeMenu();
+      if (mine) adoptLyrics(trackKey, mine.data);
+    });
+    menu.sync = item('Sync lyrics yourself', openTap);
+    menu.copy = item('Copy lyrics', copyLyrics);
+    menu.save = item('Download .lrc', downloadLyrics);
+    menu.del = item('', () => {
+      // Hand-made work: ask once more before throwing it away.
+      if (menu.del.dataset.sure !== '1') {
+        menu.del.dataset.sure = '1';
+        menu.del.textContent = 'Click again to delete for good';
+        return;
+      }
+      closeMenu();
+      deleteOwn(trackKey);
+    });
+    // YouTube listens for single-letter hotkeys on the document.
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      menuEl.addEventListener(type, e => { if (e.key !== 'Escape') e.stopPropagation(); });
+    }
+    menuEl.addEventListener('dblclick', e => e.stopPropagation());
+  }
+
+  function savePrefsAndSize(patch) {
+    savePrefs(patch);
+    applyTextSize();
+  }
+
+  function updateMenu() {
+    if (!menuOpen()) return;
+    const has = !!(lyrics && lyrics.lines && lyrics.lines.length);
+    const sync = dispSynced();
+    const mine = trackKey ? own.get(trackKey) : null;
+    menu.earlier.disabled = menu.later.disabled = !sync;
+    menu.offset.disabled = !sync || Math.abs(currentOffset) < 0.05;
+    menu.offset.textContent = `${currentOffset > 0 ? '+' : currentOffset < 0 ? '−' : ''}${Math.abs(currentOffset).toFixed(1)}s`;
+    const size = clampSize(prefs[sizePref()]);
+    menu.size.textContent = size + '%';
+    menu.size.disabled = size === 100;
+    menu.smaller.disabled = size <= SIZE_MIN;
+    menu.bigger.disabled = size >= SIZE_MAX;
+    if (menu.lang) menu.lang.value = prefs.translate;
+    menu.other.hidden = !has || lyrics.source === 'user';
+    menu.useOwn.hidden = !(mine && mine.off);
+    menu.sync.disabled = !trackKey;
+    menu.copy.disabled = menu.save.disabled = !has;
+    menu.save.textContent = has && !lyrics.synced ? 'Download .txt' : 'Download .lrc';
+    menu.del.hidden = !mine;
+    menu.del.dataset.sure = '';
+    menu.del.textContent = 'Delete my synced lyrics';
+  }
+
+  // ---- Wrong song: next candidate ----
+  let matching = false;
+  async function nextMatch() {
+    closeMenu();
+    const key = trackKey;
+    const track = getTrack();
+    if (matching || !lastResult) return;
+    if (!track || track.key !== key) { // an ad before the next song
+      toast('Try again once the song is playing');
+      return;
+    }
+    matching = true;
+    const text = res => res.lines.map(l => l.text).join('\n');
+    const turned = rejects.get(key) || [];
+    if (!turned.some(r => text(r) === text(lastResult))) turned.push(lastResult);
+    rejects.set(key, turned);
+    toast('Looking for another match…');
+    try {
+      const native = sniffedLyrics.get(track.videoId);
+      const { meta, ...plain } = track;
+      const res = await browserAPI.runtime.sendMessage({
+        type: 'otherLyrics',
+        track: { ...plain, reference: (native && native.text) || '' },
+        rejected: turned.map(text),
+      });
+      if (trackKey !== key) return;
+      if (!res || !res.ok) {
+        toast('Lyrics services are not reachable — try again in a moment');
+        return;
+      }
+      const yt = native && ytmLyricsResult(native.text, native.source);
+      if (res.data) {
+        adoptLyrics(key, res.data);
+        const m = res.data.match;
+        toast(m ? `Now showing: ${m.title} — ${m.artist}` : 'Now showing another match');
+      } else if (yt && res.native) {
+        adoptLyrics(key, yt);
+        toast('Now showing YouTube Music’s own lyrics');
+      } else if (turned.length > 1) {
+        rejects.delete(key);
+        adoptLyrics(key, turned[0]);
+        toast('No more matches — back to the first one');
+      } else {
+        rejects.delete(key);
+        toast('No other match found — try different words');
+        if (!findEl || !findEl.classList.contains('ytml-visible')) toggleFind();
+      }
+    } catch {
+      toast('Lyrics services are not reachable — try again in a moment');
+    } finally {
+      matching = false;
+    }
+  }
+
+  // ---- Copy & download ----
+  // [mm:ss.xx], rounded as a whole so 59.999 becomes 01:00.00, not 00:60.00.
+  function lrcTime(sec) {
+    const cs = Math.max(0, Math.round(sec * 100));
+    const two = n => String(n).padStart(2, '0');
+    return `[${two(Math.floor(cs / 6000))}:${two(Math.floor(cs / 100) % 60)}.${two(cs % 100)}]`;
+  }
+
+  // Provider timings are for the song itself, not for the music video they may
+  // be stretched onto here — a file is only useful with the former.
+  function lyricsAsLrc() {
+    const src = lastResult || lyrics;
+    const track = getTrack() || {};
+    const head = [['ti', track.title], ['ar', track.artist], ['al', track.album], ['length', track.duration && fmtTime(track.duration)]]
+      .filter(([, v]) => v).map(([k, v]) => `[${k}:${v}]`);
+    return [...head, ...src.lines.map(l => lrcTime(l.time + currentOffset) + l.text)].join('\n') + '\n';
+  }
+
+  const lyricsAsText = () => lyrics.lines.map(l => l.text).join('\n').trim() + '\n';
+
+  async function copyLyrics() {
+    if (!lyrics || !lyrics.lines.length) return;
+    closeMenu();
+    try {
+      await navigator.clipboard.writeText(lyricsAsText());
+      toast('Lyrics copied');
+    } catch {
+      toast('Could not copy — click the page once and try again');
+    }
+  }
+
+  function downloadLyrics() {
+    if (!lyrics || !lyrics.lines.length) return;
+    closeMenu();
+    const track = getTrack() || {};
+    const name = [track.artist, track.title].filter(Boolean).join(' - ')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || 'lyrics';
+    const url = URL.createObjectURL(new Blob([lyrics.synced ? lyricsAsLrc() : lyricsAsText()], { type: 'text/plain;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${name}.${lyrics.synced ? 'lrc' : 'txt'}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  // ---- Translation (the browser's built-in, on-device translator) ----
+  const CAN_TRANSLATE = 'Translator' in globalThis;
+  const baseLang = c => (c || '').toLowerCase().split('-')[0].replace(/^iw$/, 'he').replace(/^nb$/, 'no');
+
+  function trLanguages() {
+    const mine = baseLang(navigator.language);
+    const all = ['en', 'tr', 'de', 'fr', 'es', 'it', 'pt', 'nl', 'pl', 'ru', 'uk', 'ar', 'hi', 'id', 'vi', 'ja', 'ko', 'zh'];
+    return [mine, ...all.filter(c => c !== mine)].filter(Boolean);
+  }
+
+  function langName(code) {
+    try {
+      return new Intl.DisplayNames([code], { type: 'language' }).of(code);
+    } catch {
+      return code;
+    }
+  }
+
+  function paintTranslations() {
+    const to = prefs.translate;
+    let changed = false;
+    lineEls.forEach((el, i) => {
+      const text = lyrics && lyrics.lines[i] ? lyrics.lines[i].text : '';
+      const tr = to && text ? trCache.get(`${to}\n${text}`) : '';
+      let sub = el.querySelector('.ytml-tr');
+      if (!tr || tr === text) {
+        if (sub) {
+          sub.remove();
+          changed = true;
+        }
+        return;
+      }
+      if (!sub) {
+        sub = document.createElement('div');
+        sub.className = 'ytml-tr';
+        el.appendChild(sub);
+      }
+      if (sub.textContent !== tr) {
+        sub.textContent = tr;
+        changed = true;
+      }
+    });
+    if (changed) recenter();
+  }
+
+  async function translateLyrics(byHand) {
+    const run = ++trRun;
+    if (!CAN_TRANSLATE) return;
+    paintTranslations();
+    const to = prefs.translate;
+    if (!to || !lyrics || !lyrics.lines.length) return;
+    const all = lyrics.lines.map(l => l.text).filter(t => /\p{L}/u.test(t));
+    const todo = [...new Set(all)].filter(t => !trCache.has(`${to}\n${t}`));
+    if (!todo.length) return;
+    const say = msg => { if (byHand) toast(msg); };
+    try {
+      const guess = await browserAPI.i18n.detectLanguage(all.join('\n'));
+      const top = guess && guess.languages && guess.languages[0];
+      const from = baseLang(top && top.language);
+      if (run !== trRun) return;
+      if (!from || from === 'und') return say('Could not tell which language this is');
+      if (from === to) return say(`These lyrics are already in ${langName(to)}`);
+      const pair = `${from}>${to}`;
+      if (!translators.has(pair)) {
+        const opts = { sourceLanguage: from, targetLanguage: to };
+        const state = await Translator.availability(opts);
+        if (state === 'unavailable') return say(`This browser cannot translate ${langName(from)} → ${langName(to)}`);
+        // The browser only downloads a language after a click or key press.
+        if (state !== 'available' && !navigator.userActivation.isActive) {
+          if (run === trRun) toast('Translation needs a one-time download — pick the language again under ⋮');
+          return;
+        }
+        if (state !== 'available') toast('Downloading the translator…');
+        translators.set(pair, Translator.create({
+          ...opts,
+          monitor: m => m.addEventListener('downloadprogress', e => {
+            if (state !== 'available') toast(`Downloading the translator… ${Math.round(e.loaded * 100)}%`);
+          }),
+        }));
+        translators.get(pair).catch(() => translators.delete(pair));
+      }
+      const tr = await translators.get(pair);
+      for (let i = 0; i < todo.length; i++) {
+        if (run !== trRun || dead) return;
+        trCache.set(`${to}\n${todo[i]}`, (await tr.translate(todo[i])).trim());
+        if (i % 8 === 7 && run === trRun) paintTranslations();
+      }
+      if (run === trRun) paintTranslations();
+      if (trCache.size > 5000) trCache.clear(); // what is on screen stays painted
+    } catch (e) {
+      dbg('translate failed', e && e.message);
+      if (run === trRun) say('Translation failed — try again');
+    }
+  }
+
+  // ---- Sync lyrics yourself ----
+  // Text in, then one tap per line while the song plays. `tap` = {key, track,
+  // stage: 'text' | 'tap' | 'done' | 'share', text, lines, stamps}; a stamp is
+  // the video time its line starts at.
+  function openTap() {
+    const track = getTrack();
+    closeMenu();
+    if (!trackKey || !track || track.key !== trackKey) {
+      toast('Try again once the song is playing');
+      return;
+    }
+    closeFind();
+    exitFullscreen();
+    const draft = drafts.get(trackKey);
+    const shown = lyrics && lyrics.lines ? lyrics.lines.map(l => l.text).filter(Boolean).join('\n') : '';
+    tap = {
+      key: trackKey, stage: 'text', text: draft ? draft.text : shown, shown,
+      lines: draft ? draft.lines : [], stamps: draft ? draft.stamps : [],
+      track: {
+        // Uploads carry "(Official Video)" and the like, a catalogue should not.
+        title: parseYtTitle(track.title, track.artist).title,
+        artist: track.artist, album: track.album, duration: track.duration,
+        isVideo: IS_YT ? !track.artistTrusted : !!(track.meta && track.meta.isVideo),
+      },
+    };
+    if (!tapEl) {
+      tapEl = document.createElement('div');
+      tapEl.id = 'ytml-tap';
+      tapEl.setAttribute('role', 'dialog');
+      tapEl.setAttribute('aria-label', 'Sync lyrics yourself');
+      for (const type of ['keydown', 'keyup', 'keypress', 'dblclick']) {
+        tapEl.addEventListener(type, e => {
+          if (e.key === 'Escape' && type === 'keydown') closeTap();
+          e.stopPropagation();
+        });
+      }
+    }
+    placeControls();
+    renderTap();
+  }
+
+  function closeTap() {
+    if (!tap) return;
+    const stamps = tap.lost || tap.stamps;
+    const typed = tap.stage === 'text' && tap.text.trim() && tap.text !== tap.shown;
+    if (typed || tap.stage === 'tap') drafts.set(tap.key, { text: tap.text, lines: tap.lines, stamps });
+    tap = null;
+    if (tapEl) tapEl.remove();
+  }
+
+  // Pasted text may already be an .lrc file — the tags are not lyrics.
+  const cleanTapLines = text => text.split('\n')
+    .map(l => l.replace(/\[\d{1,2}:\d{1,2}(?:[.:]\d{1,3})?\]/g, '').replace(/^\s*\[[a-z#]+:.*\]\s*$/i, '').trim())
+    .filter(Boolean);
+
+  function renderTap() {
+    const el = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text) n.textContent = text;
+      return n;
+    };
+    const buttons = (...b) => {
+      const row = el('div', 'ytml-actions');
+      row.append(...b.filter(Boolean));
+      return row;
+    };
+    const head = el('div', 'ytml-tap-head');
+    const x = mkButton('×', closeTap, 'Close');
+    x.setAttribute('aria-label', 'Close');
+    head.append(el('b', '', tap.stage === 'share' ? 'Share on LRCLIB' : 'Sync lyrics yourself'), x);
+    tapEl.replaceChildren(head);
+
+    if (tap.stage === 'text') {
+      const area = el('textarea');
+      area.value = tap.text;
+      area.placeholder = 'Paste the lyrics here, one line per row';
+      area.setAttribute('aria-label', 'Lyrics text');
+      area.addEventListener('input', () => { tap.text = area.value; });
+      const start = resume => {
+        const lines = cleanTapLines(area.value);
+        if (lines.length < 2) {
+          toast('Paste the lyrics first — at least two lines');
+          return;
+        }
+        tap.text = area.value;
+        tap.lines = lines;
+        if (!resume) tap.stamps = [];
+        tap.lost = null;
+        drafts.delete(tap.key);
+        tap.stage = 'tap';
+        seekTo(resume ? Math.max(0, tap.stamps[tap.stamps.length - 1] + 0.05) : 0);
+        tap.movedAt = performance.now();
+        const v = getVideo();
+        if (!playerSnap && v) v.play();
+        renderTap();
+      };
+      const unchanged = () => tap.stamps.length && cleanTapLines(area.value).join('\n') === tap.lines.join('\n');
+      const go = mkButton(tap.stamps.length ? 'Start over' : 'Start', () => start(false));
+      const cont = tap.stamps.length ? mkButton(`Continue at line ${tap.stamps.length + 1}`, () => start(true)) : null;
+      if (cont) area.addEventListener('input', () => { cont.hidden = !unchanged(); });
+      tapEl.append(
+        el('p', '', 'The song starts from the beginning. Press Space (or the Tap button) the moment each line begins.'),
+        area, buttons(cont, go));
+      if (!tap.text) area.focus();
+      return;
+    }
+
+    if (tap.stage === 'tap') {
+      if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+      const list = el('div', 'ytml-tap-list');
+      tap.rows = tap.lines.map(l => el('div', '', l));
+      list.append(...tap.rows);
+      tap.info = el('p');
+      tap.info.setAttribute('role', 'status');
+      const hit = mkButton('Tap (Space)', () => {});
+      hit.classList.add('ytml-tap-hit');
+      hit.addEventListener('pointerdown', e => { // a click lands a finger-lift late
+        e.preventDefault();
+        stampLine();
+      });
+      tap.undo = mkButton('', undoStamp);
+      tap.finish = mkButton('Finish here', finishTap, 'Save the lines tapped so far and drop the rest');
+      tapEl.append(tap.info, list, buttons(
+        hit,
+        tap.undo,
+        mkButton('Play / pause', () => { if (playerSnap) bridgeCmd('play-pause'); else { const v = getVideo(); if (v) v.paused ? v.play() : v.pause(); } }),
+        tap.finish));
+      showTapLine();
+      return;
+    }
+
+    if (tap.stage === 'done') {
+      tapEl.append(
+        el('p', '', `Saved — ${tap.lines.length} lines. They will show up by themselves whenever this song plays.`),
+        el('p', 'ytml-dim', 'Slightly off? Use Timing under ⋮. To let everyone use them, share them on LRCLIB, the free lyrics library this extension reads from.'),
+        buttons(
+          mkButton('Share on LRCLIB…', () => { tap.stage = 'share'; renderTap(); }),
+          mkButton('Redo', () => { tap.stage = 'text'; tap.stamps = []; renderTap(); }),
+          mkButton('Done', closeTap)));
+      return;
+    }
+
+    // stage 'share'
+    const fields = {};
+    const form = el('div', 'ytml-tap-form');
+    for (const [k, label, value] of [
+      ['trackName', 'Title', tap.track.title], ['artistName', 'Artist', tap.track.artist], ['albumName', 'Album (or single name)', tap.track.album],
+    ]) {
+      const row = el('label', '', label);
+      fields[k] = el('input');
+      fields[k].value = value || '';
+      row.appendChild(fields[k]);
+      form.appendChild(row);
+    }
+    const note = el('p', 'ytml-dim', '');
+    note.setAttribute('role', 'status');
+    const send = mkButton('Publish', async () => {
+      const record = Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.value.trim()]));
+      if (Object.values(record).some(v => !v)) {
+        note.textContent = 'Title, artist and album are all needed.';
+        return;
+      }
+      const mine = tap;
+      send.disabled = true;
+      note.textContent = 'Publishing… LRCLIB asks for a short calculation first; it usually takes under a minute.';
+      let res = null;
+      try {
+        res = await browserAPI.runtime.sendMessage({
+          type: 'publishLyrics',
+          record: {
+            ...record,
+            duration: mine.track.duration,
+            plainLyrics: mine.lines.join('\n'),
+            syncedLyrics: mine.lines.map((l, i) => lrcTime(mine.stamps[i]) + ' ' + l).join('\n'),
+          },
+        });
+      } catch { /* background went away */ }
+      if (res && res.ok) {
+        if (tap === mine) closeTap();
+        toast('Published on LRCLIB — thank you!');
+      } else {
+        send.disabled = false;
+        note.textContent = `Not published: ${(res && res.error) || 'no answer'}. Your own copy is safe.`;
+      }
+    });
+    tapEl.append(
+      el('p', '', 'This puts the text and your timings on lrclib.net for everyone, without your name. It cannot be taken back from here.'),
+      tap.track.isVideo ? el('p', 'ytml-dim', 'You timed a music video. If its intro is longer than the song’s, these timings will be off for people playing the song itself.') : '',
+      form, note, buttons(send, mkButton('Back', () => { tap.stage = 'done'; renderTap(); })));
+  }
+
+  function showTapLine(msg) {
+    const at = tap.stamps.length;
+    tap.rows.forEach((r, i) => {
+      r.className = i < at ? 'ytml-tapped' : i === at ? 'ytml-next' : '';
+    });
+    const list = tap.rows[0].parentNode;
+    const row = tap.rows[Math.min(at, tap.rows.length - 1)];
+    list.scrollTo({ top: row.offsetTop - list.clientHeight / 3, behavior: 'smooth' });
+    tap.info.textContent = msg || `Line ${at + 1} of ${tap.lines.length} — tap when it begins`;
+    tap.finish.disabled = at < 2;
+    tap.undo.textContent = tap.lost ? `Restore ${tap.lost.length} lines (⌫)` : 'Undo (⌫)';
+    tap.undo.disabled = !tap.lost && !at;
+  }
+
+  function stampLine() {
+    if (!tap || tap.stage !== 'tap' || (playerSnap && playerSnap.ad)) return;
+    const v = getVideo();
+    const t = v ? liveTime(v) : -1;
+    const last = tap.stamps[tap.stamps.length - 1];
+    if (t < 0 || (last !== undefined && t <= last)) return;
+    tap.stamps.push(Math.round(t * 100) / 100);
+    tap.lost = null;
+    if (tap.stamps.length === tap.lines.length) finishTap();
+    else showTapLine();
+  }
+
+  // Step back one line and rewind a little, but never past the line before it.
+  function undoStamp() {
+    if (!tap || tap.stage !== 'tap') return;
+    if (tap.lost) {
+      tap.stamps = tap.lost;
+      tap.lost = null;
+      seekTo(tap.stamps[tap.stamps.length - 1] + 0.05);
+      tap.movedAt = performance.now();
+      showTapLine();
+      return;
+    }
+    if (!tap.stamps.length) return;
+    const t = tap.stamps.pop();
+    const prev = tap.stamps[tap.stamps.length - 1];
+    seekTo(Math.max(0, prev === undefined ? 0 : prev + 0.05, t - 3));
+    tap.movedAt = performance.now();
+    showTapLine();
+  }
+
+  function tapTick(v) {
+    if (!v || (playerSnap && playerSnap.ad) || trackKey !== tap.key) return;
+    const t = liveTime(v);
+    if (t < 0 || v.seeking || performance.now() - tap.movedAt < 1500) return;
+    // Rewound with the seek bar: the lines ahead get tapped again. Until the
+    // next tap, undo brings them back — a jump to the start may be an accident.
+    if (tap.stamps.length && t < tap.stamps[tap.stamps.length - 1] - 0.3) {
+      if (!tap.lost) tap.lost = [...tap.stamps];
+      while (tap.stamps.length && t < tap.stamps[tap.stamps.length - 1] - 0.3) tap.stamps.pop();
+      showTapLine();
+    }
+    // Hold the song before the queue moves on and takes the unfinished work along.
+    const dur = curDur || v.duration;
+    if (!v.paused && dur && dur - t < 1) {
+      v.pause();
+      showTapLine('End of the song — undo, rewind, or finish here');
+    }
+  }
+
+  function finishTap() {
+    if (!tap || tap.stage !== 'tap' || tap.stamps.length < 2) return;
+    tap.lines = tap.lines.slice(0, tap.stamps.length);
+    tap.text = tap.lines.join('\n');
+    drafts.delete(tap.key);
+    tap.stage = 'done';
+    adoptLyrics(tap.key, {
+      synced: true, source: 'user',
+      lines: tap.lines.map((text, i) => ({ time: tap.stamps[i], text })),
+    });
+    renderTap();
+  }
+
+  const tapHeld = new Set(); // keys whose press was a tap: their release is ours too
+  function onTapKey(e) {
+    if (e.type === 'keyup' && tapHeld.delete(e.code)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!tap || tap.stage !== 'tap' || e.altKey || e.ctrlKey || e.metaKey) return;
+    const hit = [' ', 'Enter', 'ArrowDown'].includes(e.key);
+    const undo = ['Backspace', 'ArrowUp'].includes(e.key);
+    if (!hit && !undo && e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type !== 'keydown') return;
+    tapHeld.add(e.code);
+    if (e.repeat) return;
+    if (hit) stampLine();
+    else if (undo) undoStamp();
+    else closeTap();
+  }
+
+  function deleteOwn(key) {
+    if (!key || !own.has(key)) return;
+    const active = !own.get(key).off;
+    own.delete(key);
+    persistOwn(key);
+    if (active) { // back to a regular lookup
+      cache.delete(key);
+      settled.delete(key);
+      manual.delete(key);
+      checked.delete(key);
+      if (appliedKey === key) appliedKey = null;
+      schedule();
+    }
+    toast('Your synced lyrics were deleted');
+  }
+
+  // ---- Keyboard shortcuts ----
+  function openLyricsTab() {
+    const h = IS_YTM ? findLyricsHeader() : null;
+    if (h && h.getClientRects().length && !isHeaderSelected(h)) h.click();
+  }
+
+  function onShortcut(e) {
+    if (dead) return;
+    if (e.key === 'Escape' && menuOpen()) {
+      closeMenu();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat) return;
+    if (e.getModifierState && e.getModifierState('AltGraph')) return;
+    const at = e.composedPath()[0];
+    if (at && (at.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName || ''))) return;
+    // Option+letter types a symbol on a Mac — fall back to the physical key.
+    const code = { Comma: ',', Period: '.' }[e.code] || (/^Key[A-Z]$/.test(e.code) ? e.code[3].toLowerCase() : '');
+    const key = /^[a-z,.]$/i.test(e.key) ? e.key.toLowerCase() : code;
+    const live = !!(root && root.isConnected);
+    const actions = {
+      l: () => (live ? (fullscreen ? exitFullscreen() : enterFullscreen()) : openLyricsTab()),
+      p: () => (live ? togglePip() : openLyricsTab()),
+      s: () => (live ? toggleFind() : openLyricsTab()),
+      ',': () => nudge(-NUDGE_S),
+      '.': () => nudge(NUDGE_S),
+    };
+    if (!Object.hasOwn(actions, key)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    actions[key]();
   }
 
   // ---- Bar icons (Material-style SVGs — unicode glyphs were illegible) ----
@@ -1095,6 +1869,7 @@
   const ICON_SEARCH = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>';
   const ICON_PIP = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 11h-8v6h8v-6zm-6 4h4v-2h-4v2zm8-12H3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 16H3V5h18v14z"/></svg>';
   const ICON_SYNC = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 4V1L8 5l4 4V6a6 6 0 0 1 6 6 6 6 0 0 1-.59 2.66l1.46 1.46A8 8 0 0 0 20 12a8 8 0 0 0-8-8zm0 14a6 6 0 0 1-6-6 6 6 0 0 1 .59-2.66l-1.46-1.46A8 8 0 0 0 4 12a8 8 0 0 0 8 8v3l4-4-4-4v3z"/></svg>';
+  const ICON_MORE = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>';
   const ICON_CLOSE = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>';
 
   // ---- Document Picture-in-Picture ----
@@ -1102,7 +1877,7 @@
     'html,body{height:100%}' +
     'body.ytml-pip{margin:0;background:#0a0a0d;overflow:hidden}' +
     'body.ytml-pip #ytml-plus-root{height:100vh!important;max-height:none!important;width:auto!important;padding-top:40px;padding-left:24px;padding-right:24px}' +
-    'body.ytml-pip #ytml-plus-root .ytml-line{font-size:19px}';
+    'body.ytml-pip #ytml-plus-root .ytml-line{font-size:calc(19px * var(--ytml-fz, 1))}';
 
   function ensurePipButton() {
     if (!('documentPictureInPicture' in window)) return;
@@ -1111,7 +1886,7 @@
       pipBtn.id = 'ytml-plus-pip';
       pipBtn.type = 'button';
       pipBtn.innerHTML = ICON_PIP;
-      pipBtn.title = 'Floating lyrics window';
+      pipBtn.title = 'Floating lyrics window (Alt+P)';
       pipBtn.setAttribute('aria-label', 'Open lyrics in a floating window');
       pipBtn.addEventListener('click', togglePip);
       // Warm the stylesheet cache early: requestWindow() needs transient user
@@ -1188,6 +1963,8 @@
       w.document.body.className = 'ytml-pip';
       w.document.documentElement.classList.toggle('ytml-nofill', !prefs.fill);
       w.document.body.appendChild(root);
+      applyTextSize();
+      w.document.addEventListener('keydown', onShortcut, true);
       showPipPlaceholder();
       if (pipBtn) pipBtn.classList.add('ytml-on');
       // Only the tracked window may trigger the restore — a superseded
@@ -1213,6 +1990,7 @@
     if (root && panel && panel.isConnected && !fullscreen) {
       panel.appendChild(root);
       placeControls();
+      applyTextSize();
       if (dispSynced() && activeIdx >= 0) {
         requestAnimationFrame(() => scrollToActive(activeIdx, 'auto'));
       }
@@ -1295,7 +2073,13 @@
       persistOffsets();
     }
     updateSyncChip();
+    updateMenu();
     if (announce) toast(Math.abs(o) < 0.05 ? 'Sync offset reset' : `Lyrics shifted ${o > 0 ? '+' : ''}${o.toFixed(1)}s`);
+  }
+
+  function nudge(by) {
+    if (!trackKey || !dispSynced()) return;
+    setOffset(Math.round((currentOffset + by) * 100) / 100, true);
   }
 
   let offsetsLoaded = false;
@@ -1354,6 +2138,50 @@
     }, 400);
   }
 
+  const ownReady = browserAPI.storage.local.get(STORE_OWN).then(res => {
+    for (const [k, v] of Object.entries(res[STORE_OWN] || {})) if (v && v.data && !own.has(k)) own.set(k, v);
+  }).catch(() => { /* storage unavailable */ });
+
+  // One key at a time on top of what is stored: another tab may have saved
+  // its own song meanwhile.
+  let ownWrites = Promise.resolve();
+  function persistOwn(key) {
+    ownWrites = ownWrites.then(async () => {
+      const all = (await browserAPI.storage.local.get(STORE_OWN))[STORE_OWN] || {};
+      if (own.has(key)) all[key] = own.get(key);
+      else delete all[key];
+      await browserAPI.storage.local.set({ [STORE_OWN]: all });
+    }).catch(() => toast('Could not save — browser storage is unavailable'));
+  }
+
+  let prefWrites = Promise.resolve();
+  function savePrefs(patch) {
+    Object.assign(prefs, patch);
+    prefWrites = prefWrites.then(async () => {
+      const cur = (await browserAPI.storage.local.get(STORE_PREFS))[STORE_PREFS];
+      await browserAPI.storage.local.set({ [STORE_PREFS]: Object.assign({}, cur, patch) });
+    }).catch(() => { /* storage unavailable */ });
+  }
+
+  const clampSize = v => Math.min(SIZE_MAX, Math.max(SIZE_MIN, Number(v) || 100));
+  const sizePref = () => (pipWin ? 'sizePip' : fullscreen ? 'sizeFs' : 'sizePanel');
+
+  // Set on the root itself so it travels with it into the floating window.
+  function applyTextSize() {
+    if (!root) return;
+    const v = String(clampSize(prefs[sizePref()]) / 100);
+    if (root.style.getPropertyValue('--ytml-fz') !== v) {
+      root.style.setProperty('--ytml-fz', v);
+      recenter();
+    }
+    updateMenu();
+  }
+
+  function recenter() {
+    if (!root || !dispSynced() || Date.now() < suppressUntil) return;
+    requestAnimationFrame(() => scrollToActive(activeIdx, 'auto'));
+  }
+
   let prefsLoaded = false;
   let prefsReady = false; // stored prefs applied — `prefs` holds defaults until then
   async function loadPrefs() {
@@ -1365,6 +2193,8 @@
     } catch { /* storage unavailable */ }
     prefsReady = true;
     applyPrefFill();
+    applyTextSize();
+    translateLyrics(false);
   }
 
   function applyPrefFill() {
@@ -1377,13 +2207,19 @@
   try {
     browserAPI.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes[STORE_PREFS]) {
+        const was = prefs.translate;
         Object.assign(prefs, changes[STORE_PREFS].newValue || {});
         applyPrefFill();
+        applyTextSize();
+        if (prefs.translate !== was) translateLyrics(false);
       }
     });
   } catch { /* api unavailable */ }
 
   async function storedLyrics(key) {
+    await ownReady;
+    const mine = own.get(key);
+    if (mine && !mine.off) return { data: mine.data, manual: true };
     if (storageMiss.has(key)) return undefined;
     try {
       const all = (await browserAPI.storage.local.get(STORE_LYRICS))[STORE_LYRICS] || {};
@@ -1424,18 +2260,39 @@
     }, 400);
   }
 
-  function renderStatus(text) {
+  function renderStatus(text, actions = []) {
     if (!root) return;
-    root.innerHTML = '';
-    const el = document.createElement('div');
-    el.className = 'ytml-status';
-    el.textContent = text;
-    root.appendChild(el);
+    // update() calls this on every poll — rebuilding would swallow clicks.
+    const shown = root.children.length === 1 && root.firstChild.dataset.status === text;
+    if (!shown) {
+      root.innerHTML = '';
+      const el = document.createElement('div');
+      el.className = 'ytml-status';
+      el.dataset.status = text;
+      el.textContent = text;
+      if (actions.length) {
+        const row = document.createElement('div');
+        row.className = 'ytml-actions';
+        row.append(...actions.map(([label, cb]) => mkButton(label, cb)));
+        el.appendChild(row);
+      }
+      root.appendChild(el);
+    }
     lyrics = null;
     lineEls = [];
     activeIdx = -1;
     updateJumpButton();
     updateFsVisibility();
+  }
+
+  function mkButton(label, cb, title) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ytml-btn';
+    b.textContent = label;
+    if (title) b.title = title;
+    b.addEventListener('click', cb);
+    return b;
   }
 
   function wordSpan(text, time, end) {
@@ -1452,7 +2309,10 @@
     root.scrollTop = 0; // innerHTML rebuild keeps the previous song's scroll
     lineEls = [];
     activeIdx = -1;
+    waits = [];
+    curWait = null;
     const sync = dispSynced();
+    if (sync) addWait(-1);
     lyrics.lines.forEach((line, i) => {
       const el = document.createElement('div');
       if (!line.text && !sync) {
@@ -1518,6 +2378,7 @@
       }
       lineEls.push(el);
       root.appendChild(el);
+      if (sync) addWait(i);
     });
     const credit = document.createElement('div');
     credit.className = 'ytml-credit';
@@ -1529,6 +2390,8 @@
       credit.innerHTML =
         'Lyrics: <a href="https://lrc.cx" target="_blank" rel="noopener noreferrer">lrc.cx</a>' +
         (lyrics.wordSync ? ' · karaoke' : ' · synced');
+    } else if (lyrics.source === 'user') {
+      credit.textContent = 'Synced by you';
     } else {
       credit.textContent = lyrics.attribution || 'Source: YouTube Music';
     }
@@ -1537,6 +2400,59 @@
       credit.appendChild(document.createTextNode(' · right-click a line to re-sync'));
     }
     root.appendChild(credit);
+    updateMenu();
+    translateLyrics(false);
+  }
+
+  // Register the instrumental break after line `i` (-1 = the intro), if there
+  // is one worth counting down. Only real evidence counts: an empty line, or a
+  // line whose end is known. Plain LRC does not say when a line stops.
+  function addWait(i) {
+    const { lines } = lyrics;
+    const cur = lines[i];
+    const next = lines[i + 1];
+    if (cur && !cur.text) {
+      // Several empty lines in a row are one break; each takes the count over.
+      let first = i;
+      while (first > 0 && !lines[first - 1].text) first--;
+      const sung = lines.slice(i + 1).find(l => l.text);
+      if (!sung || sung.time - lines[first].time < WAIT_MIN_S) return;
+      pushWait(lineEls[i], false, cur.time, sung.time);
+      return;
+    }
+    const from = cur ? cur.end : 0;
+    if (from == null || !next || !next.text || next.time - from < WAIT_MIN_S) return;
+    const el = document.createElement('div');
+    el.className = 'ytml-wait';
+    el.textContent = '♪';
+    root.appendChild(el);
+    pushWait(el, true, from, next.time);
+  }
+
+  function pushWait(el, row, from, to) {
+    const num = document.createElement('span');
+    num.className = 'ytml-wait-n';
+    el.appendChild(num);
+    waits.push({ el, num, row, from, to });
+  }
+
+  function updateWait(t) {
+    let w = null;
+    for (const x of waits) if (t >= x.from && t < x.to) w = x;
+    if (w !== curWait) {
+      if (curWait) {
+        curWait.el.classList.remove('ytml-waiting');
+        curWait.num.textContent = '';
+      }
+      curWait = w;
+      if (w) {
+        w.el.classList.add('ytml-waiting');
+        if (w.row && Date.now() >= suppressUntil) centerOn(w.el, 'smooth');
+      }
+    }
+    if (!w) return;
+    const left = String(Math.ceil(w.to - t));
+    if (w.num.textContent !== left) w.num.textContent = left;
   }
 
   function maybeAutoOpen(key) {
@@ -1583,7 +2499,8 @@
     dbg('apply:', trackKey, res.lines.length, 'lines,', res.synced ? 'synced' : 'plain', '· src:', res.source);
     // Provider lyrics are timed to the song version; when a music video is
     // playing, its segmentMap corrects for intro/outro/cut differences.
-    if (res.synced && currentMeta && currentMeta.isVideo && currentMeta.segMap && currentMeta.segMap.length) {
+    // Lyrics synced by the user were timed against this very video.
+    if (res.synced && res.source !== 'user' && currentMeta && currentMeta.isVideo && currentMeta.segMap && currentMeta.segMap.length) {
       lyrics = applySegMap(res, currentMeta.segMap);
       segMapApplied = true;
       dbg('segMap applied:', currentMeta.segMap.length, 'segments');
@@ -1752,7 +2669,7 @@
       }
       track = await withMeta(track);
       const native = sniffedLyrics.get(track.videoId);
-      const res = await browserAPI.runtime.sendMessage({
+      const res = missed.get(track.key) === trackSig(track) ? { ok: true, data: null } : await browserAPI.runtime.sendMessage({
         type: 'fetchLyrics',
         track: { ...track, reference: (native && native.text) || '' },
       });
@@ -1796,6 +2713,40 @@
     } catch {
       if (cache.get(track.key) === 'pending') cache.delete(track.key);
       retryAfter.set(track.key, Date.now() + 8000);
+    }
+  }
+
+  // Look the queued song up while the current one plays, so its lyrics are there
+  // the moment it starts. Under the same conditions as a regular lookup: lyrics
+  // on screen, or auto-open on.
+  async function prefetchNext() {
+    const id = playerSnap && playerSnap.nextId;
+    if (dead || !IS_YTM || !id || playerSnap.ad || prefetched.has(id) || !prefsReady) return;
+    if (!settled.has(trackKey) || performance.now() - trackChangedAt < PREFETCH_AFTER_MS) return;
+    if (!panel && !prefs.autoOpen) return;
+    const meta = sniffedMeta.get(id);
+    const key = `v:${id}`;
+    if (!meta || !meta.title || !meta.artist || !meta.durationMs || inflight.has(key) || settled.has(key)) return;
+    prefetched.add(id);
+    inflight.add(key); // the regular lookup waits for this one instead of repeating it
+    try {
+      if (await storedLyrics(key)) return;
+      const track = {
+        title: meta.title, artist: meta.artist, album: meta.album || '',
+        duration: Math.round(meta.durationMs / 1000), key, videoId: id, artistTrusted: !meta.isVideo,
+      };
+      const res = await browserAPI.runtime.sendMessage({ type: 'fetchLyrics', track });
+      // A miss stays open: YouTube's own lyrics can still turn up when it plays.
+      if (res && res.ok && !res.data) missed.set(key, trackSig(track));
+      if (!res || !res.ok || !res.data || settled.has(key)) return;
+      cache.set(key, res.data);
+      settled.add(key);
+      askedSig.set(key, trackSig(track));
+      persistLyrics(key, res.data);
+      dbg('prefetched:', key, '|', track.title, '·', track.artist);
+    } catch { /* the regular lookup will try again */ } finally {
+      inflight.delete(key);
+      schedule();
     }
   }
 
@@ -1888,7 +2839,13 @@
       currentOffset = offsetFor(track.key);
       trackChangedAt = performance.now();
       updateSyncChip();
+      updateMenu();
       if (fullscreen) updateFsMeta();
+      if (tap && tap.key !== trackKey && tap.stage !== 'share') {
+        const { key } = tap;
+        closeTap();
+        if (drafts.has(key)) toast('Song changed — your sync is kept as a draft until you close the tab');
+      }
     }
 
     // The result was queried with whatever metadata was available at the time.
@@ -1905,8 +2862,11 @@
     }
     const cached = cache.get(track.key);
     if (cached === 'none') {
-      if ((IS_YT || forcedLyricsSelected()) && ensureUI()) {
-        renderStatus('No lyrics found for this song');
+      if ((IS_YT || forcedLyricsSelected() || (lyricsTabSelected() && !nativeShelfHasText())) && ensureUI()) {
+        renderStatus('No lyrics found for this song', [
+          ['Search', () => { if (!findEl || !findEl.classList.contains('ytml-visible')) toggleFind(); }],
+          ['Sync lyrics yourself', openTap],
+        ]);
         return;
       } else {
         teardown();
@@ -2024,8 +2984,10 @@
       root.scrollTo({ top: 0, behavior });
       return;
     }
-    const el = lineEls[idx];
-    if (!el) return;
+    if (lineEls[idx]) centerOn(lineEls[idx], behavior);
+  }
+
+  function centerOn(el, behavior) {
     const top = el.offsetTop - root.clientHeight / 2 + el.clientHeight / 2;
     root.scrollTo({ top: Math.max(0, top), behavior });
   }
@@ -2044,6 +3006,7 @@
           fsPlayEl.innerHTML = v.paused ? SVG_PLAY : SVG_PAUSE;
         }
       }
+      if (tap && tap.stage === 'tap') tapTick(v);
       // appliedKey lags the snap across a track change — while it still
       // points at the previous song, don't let its lines highlight/scroll
       // against the new song's clock (update() re-renders within ~250ms).
@@ -2057,6 +3020,7 @@
           if (Date.now() >= suppressUntil) scrollToActive(idx);
           updateJumpButton();
         }
+        updateWait(t);
         const el = idx >= 0 ? lineEls[idx] : null;
         if (el && prefs.fill) {
           if (el.dataset.words) {
@@ -2198,8 +3162,10 @@
     fsStage.insertBefore(root, fsBarEl);
     document.body.appendChild(fsWrap);
     document.body.classList.add('ytml-fs');
+    closeTap();
     updateFsMeta();
     placeControls();
+    applyTextSize();
     wakeCursor();
     if (dispSynced() && activeIdx >= 0) {
       requestAnimationFrame(() => scrollToActive(activeIdx, 'auto'));
@@ -2289,9 +3255,16 @@
     schedule();
   }, true);
 
+  // Window + capture: ahead of YouTube's own hotkeys on the same keys.
+  window.addEventListener('keydown', onTapKey, true);
+  window.addEventListener('keyup', onTapKey, true);
+  window.addEventListener('keydown', onShortcut, true);
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && fullscreen) exitFullscreen();
   });
+  document.addEventListener('pointerdown', e => {
+    if (menuEl && !menuEl.contains(e.target) && !(moreBtn && moreBtn.contains(e.target))) closeMenu();
+  }, true);
 
   document.addEventListener('mousemove', () => {
     if (fullscreen) wakeCursor();
@@ -2308,7 +3281,10 @@
 
   loadOffsets();
   loadPrefs();
-  poll = setInterval(update, POLL_MS);
+  poll = setInterval(() => {
+    update();
+    prefetchNext();
+  }, POLL_MS);
   requestAnimationFrame(tick);
   update();
 })();

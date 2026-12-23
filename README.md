@@ -16,6 +16,14 @@ Karaoke-style synchronized lyrics for YouTube Music **and youtube.com** — a ze
 - **Click a line to seek** — any timed line jumps playback to its timestamp.
 - **Right-click to re-sync** — if lyrics are slightly off (different intros on YouTube versions), right-click the line that should be playing. The offset is remembered per song.
 - **Per-song sync toggle** — manually-picked lyrics that don't line up? The `⟳` button renders them as plain static text for that song only (no auto-scroll, no highlighting). Remembered per song.
+- **Timing buttons** — shift the lyrics by half a second at a time from the `⋮` menu or with `Alt+,` / `Alt+.`; remembered per song.
+- **Sync lyrics yourself** — for songs nobody has timed yet: paste the text, then press Space as each line begins. Saved on your device for good (it never expires), and optionally shared on LRCLIB so everyone gets it.
+- **Wrong lyrics?** — one click in the `⋮` menu turns the current match down and shows the next candidate.
+- **Translation under each line** — uses Chrome's built-in translator, which runs on your device; the first use of a language downloads it once. Not available in Firefox, which has no such API.
+- **Text size** — separate sizes for the panel, fullscreen, and the floating window (`⋮` menu or toolbar popup).
+- **Copy & download** — copy the text, or save an `.lrc` file (`.txt` when the lyrics have no timings).
+- **Instrumental countdown** — a `♪` counts down the seconds until the singing starts again, when the lyrics data marks the break.
+- **Next song ready** — the queued song is looked up while the current one plays, so its lyrics are there as it starts.
 - **Auto video↔song timing** — when a music video plays on YouTube Music, YouTube's own segment map shifts lyric timestamps to match (intro/outro/cut differences handled automatically; manual re-sync still available on top).
 - **Internal player bridge** — metadata, seeking, and prev/next go through YouTube Music's own player API (videoId-accurate), not fragile DOM scraping; DOM selectors remain as graceful fallbacks.
 - **Fullscreen lyrics** — a floating button expands into a premium fullscreen view: glowing album art, track info, full playback controls (prev/play/next + seek bar), and an auto-hiding cursor. `Esc` exits.
@@ -25,6 +33,17 @@ Karaoke-style synchronized lyrics for YouTube Music **and youtube.com** — a ze
 - **Ad-safe metadata** — track info is read from the player bar / player API, and lyric syncing freezes during ads, so ads can't poison the lyrics lookup.
 - **Works on youtube.com too** — on regular YouTube, the lyrics view docks inside the player next to music videos (detected via YouTube's own "Music in this video" metadata, the Music category, and `- Topic` channels, not blind guessing). Toggleable from the popup. YouTube support is best-effort — **YouTube Music is recommended** for the most accurate sync and coverage.
 - **Ambient design** — album-art tinted background, distance-based line fading, smooth transitions.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| `Alt+L` | Fullscreen lyrics (opens the Lyrics tab first if needed) |
+| `Alt+P` | Floating window |
+| `Alt+S` | Search lyrics |
+| `Alt+,` / `Alt+.` | Lyrics 0.5 s earlier / later |
+
+They work while a YouTube Music or YouTube tab has focus, and are off while you type in a text field.
 
 ## Install
 
@@ -72,20 +91,20 @@ A Chrome Web Store listing is in progress.
 | `content.js` | Detects the Lyrics tab, injects the custom UI, tracks playback via `requestAnimationFrame` + binary search, word-level karaoke painting, manual resync, fullscreen, persistent cache, user prefs |
 | `player-bridge.js` | MAIN-world bridge — reads YouTube Music's internal `movie_player` API (videoId, title, artist, duration, play state) and executes seek/play/prev/next via `ytml-cmd` events |
 | `sniffer.js` | MAIN-world request observer — watches YouTube Music's own `/next` + `/browse` responses for authoritative track metadata, song↔video counterparts + segment maps, and native lyrics; on youtube.com it reads the "Music in this video" info rows |
-| `popup.html` / `popup.js` | Toolbar popup — Karaoke fill, Auto-open, and youtube.com toggles |
-| `background.js` | Service worker — provider chain (LRCLIB `/api/get` + `/api/search`, then lrc.cx `/jsonapi`), TTML/LRC parsers, request timeouts |
+| `popup.html` / `popup.js` | Toolbar popup — Karaoke fill, Auto-open, and youtube.com toggles, text sizes |
+| `background.js` | Service worker — provider chain (LRCLIB `/api/get` + `/api/search`, then lrc.cx `/jsonapi`), TTML/LRC parsers, request timeouts, publishing to LRCLIB |
 | `styles.css` | Spotify-style visuals, karaoke fills, fullscreen layout |
 
 Lyrics lookup flow:
 
 1. The content script identifies the current track from a layered chain: player bar DOM (ad-safe) → sniffed Innertube metadata → Media Session → `movie_player` API — keyed by videoId when the player bridge is live. On youtube.com it uses the bridge + sniffed "Music in this video" rows, falling back to `Artist - Title` title parsing — and only runs on videos that look like music.
 2. The background worker queries LRCLIB for an exact match, falls back to LRCLIB search, then to lrc.cx (queried in parallel so a miss costs no extra wait; Apple Music catalogue data — preferring word-timed TTML entries, scored by title/artist/duration similarity). A candidate must prove its title and artist: unexplained extra words mean another song, and when the artist is unknown the entries of that name and length have to agree on the words. YouTube Music's own lyrics, once seen, are compared with the match on your device and replace it if they disagree. If better track metadata arrives after a lookup, the song is looked up again. YouTube Music's own lyrics (sniffed or scraped) are the last resort.
-3. Results are cached in memory and persisted to `chrome.storage.local` (30-day TTL for lyrics, 3-day for misses, ~250-entry LRU), so replayed songs load instantly and work offline.
+3. Results are cached in memory and persisted to `chrome.storage.local` (30-day TTL for lyrics, 3-day for misses, ~250-entry LRU; lyrics you synced yourself are kept separately and never expire), so replayed songs load instantly and work offline.
 4. `video.currentTime` drives the active-line highlight and per-word progress; YouTube's song↔video segment map fixes music-video timing automatically, and a per-song manual offset covers the rest.
 
 ## Privacy
 
-Only the current track's title, artist, album, and duration are sent to the lyrics providers (LRCLIB and lrc.cx) to find lyrics — when lyrics are being shown, or when a song starts on YouTube Music with auto-open enabled (the default), and only if they are not already cached. Playback position never leaves the page. Cached lyrics and sync offsets are stored locally in your browser. See [store/privacy-policy.html](store/privacy-policy.html) for the full policy.
+Only the current track's title, artist, album, and duration are sent to the lyrics providers (LRCLIB and lrc.cx) to find lyrics — when lyrics are being shown, or when a song starts on YouTube Music with auto-open enabled (the default), and only if they are not already cached. Under the same conditions the next song in the YouTube Music queue is looked up a few seconds into the current one. Lyrics you sync yourself stay on your device unless you press Publish; then the text, your timings, and the title, artist, album and duration go to LRCLIB, where they are public. Translation runs inside the browser. Playback position never leaves the page. Cached lyrics, lyrics you synced, and sync offsets are stored locally in your browser. See [store/privacy-policy.html](store/privacy-policy.html) for the full policy.
 
 ## Notes
 
