@@ -1,6 +1,6 @@
 {
   "name": "ytm-lyrics-plus",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Karaoke-style lyrics for YouTube Music & YouTube — word-by-word sync, click-to-seek, fullscreen, offline cache. Zero configuration.",
   "scripts": {
