@@ -102,6 +102,8 @@
   const cache = new Map(); // key -> lyrics obj | 'none' | 'pending'
   const fetchRetries = new Map(); // key -> count
   const retryAfter = new Map(); // key -> timestamp
+  const inflight = new Set(); // keys with a storage/provider lookup running
+  const settled = new Set(); // keys whose lookup finished (or that the user picked by hand)
   const noneSig = new Map(); // key -> metadata signature a 'none' was queried with
   const offsets = new Map(); // key -> seconds
   const nosync = new Set(); // track.key set — synced lyrics rendered as static text
@@ -134,10 +136,18 @@
   // ---- MAIN-world bridges (player-bridge.js + sniffer.js) ----
   // CustomEvents on `document` cross the MAIN/ISOLATED boundary. Everything
   // they provide is additive: without them the extension keeps working off
-  // DOM/mediaSession fallbacks.
+  // DOM/mediaSession fallbacks. Details travel as JSON strings: Firefox blocks
+  // page scripts from reading objects created in this isolated world.
+  const eventDetail = e => {
+    try {
+      return JSON.parse(e.detail);
+    } catch {
+      return null;
+    }
+  };
 
   document.addEventListener('ytml-player-snapshot', e => {
-    const d = e && e.detail;
+    const d = eventDetail(e);
     if (d && d.videoId) {
       // Detect the track change on the first bridge frame, not the next poll.
       // Skip while an ad is showing — getVideoData() can return the ad
@@ -160,7 +170,7 @@
   });
 
   document.addEventListener('ytml-sniffed', e => {
-    const d = e && e.detail;
+    const d = eventDetail(e);
     if (!d) return;
     try {
     if (d.type === 'meta' && d.meta && d.meta.id) {
@@ -190,7 +200,9 @@
           const ytm = ytmLyricsResult(d.text, d.source);
           if (ytm) {
             cache.set(lyrKey, ytm);
-            persistLyrics(lyrKey, ytm);
+            // Interim until the providers have answered — persisting it now
+            // would pin the plain text for the whole cache TTL.
+            if (cur === 'none') persistLyrics(lyrKey, ytm);
             if (lyrKey === trackKey) appliedKey = null;
           }
         }
@@ -210,7 +222,7 @@
 
   function bridgeCmd(op, t) {
     try {
-      document.dispatchEvent(new CustomEvent('ytml-cmd', { detail: { op, t } }));
+      document.dispatchEvent(new CustomEvent('ytml-cmd', { detail: JSON.stringify({ op, t }) }));
       return true;
     } catch {
       return false;
@@ -1051,6 +1063,7 @@
     const key = findKey || trackKey;
     if (!it.res || !key) return;
     cache.set(key, it.res);
+    settled.add(key); // a lookup still in flight must not replace the pick
     persistLyrics(key, it.res);
     const liveKey = playerSnap && playerSnap.videoId ? `v:${playerSnap.videoId}` : trackKey;
     if (key === liveKey) {
@@ -1327,6 +1340,7 @@
   }
 
   let prefsLoaded = false;
+  let prefsReady = false; // stored prefs applied — `prefs` holds defaults until then
   async function loadPrefs() {
     if (prefsLoaded) return;
     prefsLoaded = true;
@@ -1334,6 +1348,7 @@
       const obj = (await browserAPI.storage.local.get(STORE_PREFS))[STORE_PREFS];
       if (obj && typeof obj === 'object') Object.assign(prefs, obj);
     } catch { /* storage unavailable */ }
+    prefsReady = true;
     applyPrefFill();
   }
 
@@ -1362,7 +1377,8 @@
         storageMiss.add(key);
         return undefined;
       }
-      const ttl = entry.data ? TTL_LYRICS : TTL_NONE;
+      // YouTube Music's own plain text means the providers had nothing — a miss.
+      const ttl = entry.data && entry.data.source !== 'ytm' ? TTL_LYRICS : TTL_NONE;
       if (Date.now() - (entry.ts || 0) > ttl) return undefined;
       return entry.data || 'none';
     } catch {
@@ -1522,6 +1538,19 @@
     }, 300);
   }
 
+  // While another tab is selected there is no panel to render into, so the
+  // regular lookup never runs. Auto-open has to look the song up first to know
+  // whether synced lyrics exist. Needs the bridge's videoId: DOM metadata can
+  // describe an ad.
+  function autoOpenLookup(track, cached) {
+    if (!IS_YTM || !prefsReady || !prefs.autoOpen || !track.videoId) return;
+    if (autoOpened.has(track.key) || userNavigated.has(track.key) || nosync.has(track.key)) return;
+    const h = findLyricsHeader();
+    if (!h || isHeaderSelected(h) || !h.getClientRects().length) return;
+    if (cached && cached.synced) maybeAutoOpen(track.key);
+    else if (!settled.has(track.key)) requestLyrics(track);
+  }
+
   function applyResult(res) {
     if (!res || res === 'none') {
       lastResult = null;
@@ -1640,16 +1669,31 @@
     img.src = url;
   }
 
+  function requestLyrics(track) {
+    if (inflight.has(track.key) || Date.now() < (retryAfter.get(track.key) || 0)) return;
+    inflight.add(track.key);
+    fetchTrack(track).then(() => {
+      inflight.delete(track.key);
+      if (!dead) update();
+    });
+  }
+
   async function fetchTrack(track) {
-    cache.set(track.key, 'pending');
+    // Sniffed native lyrics may already be cached as an interim — keep them.
+    if (!cache.has(track.key)) cache.set(track.key, 'pending');
     try {
       const stored = await storedLyrics(track.key);
+      if (settled.has(track.key)) return;
       if (stored !== undefined) {
-        cache.set(track.key, stored);
+        settled.add(track.key);
+        cache.set(track.key, stored === 'none' ? nativeFallback(track) || 'none' : stored);
+        if (appliedKey === track.key) appliedKey = null;
         return;
       }
       const res = await browserAPI.runtime.sendMessage({ type: 'fetchLyrics', track });
+      if (settled.has(track.key)) return; // picked by hand meanwhile
       if (res && res.ok) {
+        settled.add(track.key);
         // Everything nativeFallback reads is keyed/checked by track.videoId, so
         // a mid-fetch track change still caches the right song under track.key.
         const data = res.data || nativeFallback(track) || null;
@@ -1669,8 +1713,11 @@
         const tries = (fetchRetries.get(track.key) || 0) + 1;
         fetchRetries.set(track.key, tries);
         if (tries >= MAX_FETCH_RETRIES) {
-          cache.set(track.key, 'none');
-          noneSig.set(track.key, trackSig(track));
+          settled.add(track.key);
+          if (!cache.has(track.key)) {
+            cache.set(track.key, 'none');
+            noneSig.set(track.key, trackSig(track));
+          }
           dbg('gave up fetching', track.key);
         } else {
           retryAfter.set(track.key, Date.now() + Math.min(3000 * 2 ** (tries - 1), 30000));
@@ -1695,7 +1742,8 @@
     // Freeze during ads on both hosts — getVideoData() can carry the ad
     // creative's id, and resolving it as a track would wipe the panel and
     // send provider lookups for ad metadata.
-    if (playerSnap && playerSnap.ad) {
+    // The bridge has no snapshot yet during a pre-roll, so check the DOM too.
+    if ((playerSnap && playerSnap.ad) || document.querySelector('#movie_player.ad-showing')) {
       dbgOnce('adfreeze', 'ad freeze');
       return;
     }
@@ -1744,7 +1792,7 @@
     if (needProbe) {
       ytProbeKey = track.key;
       try {
-        document.dispatchEvent(new CustomEvent('ytml-probe', { detail: { videoId: track.videoId } }));
+        document.dispatchEvent(new CustomEvent('ytml-probe', { detail: JSON.stringify({ videoId: track.videoId }) }));
       } catch { /* noop */ }
     }
     forceEnableLyricsTab();
@@ -1781,6 +1829,7 @@
       const sig = noneSig.get(track.key);
       if (sig && sig !== trackSig(track)) {
         noneSig.delete(track.key);
+        settled.delete(track.key);
         cache.delete(track.key);
         cached = undefined;
       } else if ((IS_YT || forcedLyricsSelected()) && ensureUI()) {
@@ -1793,13 +1842,13 @@
     }
     if (!ensureUI()) {
       teardown();
+      autoOpenLookup(track, cached);
       return;
     }
+    // Runs for sniffed interim lyrics too: they must not stop the providers
+    // from being asked for a synced version.
+    if (!settled.has(track.key)) requestLyrics(track);
     if (cached === undefined || cached === 'pending') {
-      if (cached === undefined) {
-        const readyAt = retryAfter.get(track.key) || 0;
-        if (Date.now() >= readyAt) fetchTrack(track).then(() => !dead && update());
-      }
       // While a fetch is in flight the previous song's lyrics must not stay
       // on screen syncing to the new song's clock.
       if (appliedKey !== track.key) renderStatus('Loading lyrics…');

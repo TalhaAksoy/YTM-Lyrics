@@ -208,6 +208,13 @@ ytmusic-tab-renderer.ytml-plus-host > *:not(#ytml-plus-root):not(#ytml-plus-jump
   width: calc((1 - var(--ytml-lyrics-f, 0.2)) * 100%) !important;
 }
 
+/* YouTube's top-right buttons (cards, watch later, …) sit in their own layer
+   above the panel and swallow clicks on the lyrics bar whenever the controls
+   are showing — end that layer where the panel starts. */
+#movie_player.ytml-split:not(.ytp-mini) .ytp-overlay-top-right {
+  right: calc(max(150px, var(--ytml-lyrics-f, 0.2) * 100%) + 12px) !important;
+}
+
 /* Same for the full-width top gradient: it is a separate layer sitting over
    the panel's top strip — shrink it and make it click-transparent so the
    lyrics bar underneath stays clickable. */

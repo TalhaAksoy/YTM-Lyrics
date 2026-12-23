@@ -68,7 +68,7 @@
 
   function emit(type, payload) {
     try {
-      document.dispatchEvent(new CustomEvent(EV_OUT, { detail: Object.assign({ type }, payload) }));
+      document.dispatchEvent(new CustomEvent(EV_OUT, { detail: JSON.stringify(Object.assign({ type }, payload)) }));
     } catch {
       /* detail must stay JSON-serializable */
     }
@@ -299,8 +299,12 @@
   }
 
   document.addEventListener('ytml-probe', e => {
-    const id = e && e.detail && e.detail.videoId;
-    if (id) probeQueue(id);
+    try {
+      const { videoId } = JSON.parse(e.detail);
+      if (videoId) probeQueue(videoId);
+    } catch {
+      /* malformed request */
+    }
   });
 
   // ---- youtube.com: "Music in this video" structured rows ----

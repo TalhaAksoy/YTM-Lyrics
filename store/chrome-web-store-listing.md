@@ -45,7 +45,7 @@ Open a track in YouTube Music — lyrics appear on their own. On regular YouTube
 
 ### `host_permissions`: `https://lrclib.net/*` and `https://api.lrc.cx/*`
 
-The background service worker makes HTTPS requests to LRCLIB’s `/api/get` endpoint and, if there is no exact match, `/api/search`. If LRCLIB has no match, it queries lrc.cx’s `/jsonapi` endpoint, which can return word-timed lyrics. Both requests send the current track title and artist, with album name and duration when available, solely to retrieve lyrics. The extension does not contact other API hosts.
+The background service worker makes HTTPS requests to LRCLIB’s `/api/get` endpoint and, if there is no exact match, `/api/search`. At the same time it queries lrc.cx’s `/jsonapi` endpoint, which can return word-timed lyrics and is used when LRCLIB has no match. Lookups run when lyrics are shown or, with auto-open enabled (the default), when a song starts on YouTube Music. Both requests send the current track title and artist, with album name and duration when available, solely to retrieve lyrics. The extension does not contact other API hosts.
 
 ### `permissions`: `storage`
 

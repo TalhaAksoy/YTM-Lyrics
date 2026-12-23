@@ -56,7 +56,7 @@ Output:
 ### Firefox notes
 
 - Requires **Firefox ≥128** (the `world: "MAIN"` content-script field).
-- The **floating-window (PiP) button is hidden** — Firefox has no `documentPictureInPicture` API.
+- The **floating-window (PiP) button** appears only where Firefox provides the `documentPictureInPicture` API (verified on Firefox 162); older versions simply don't show it.
 - Temporary add-ons via `about:debugging` are removed when Firefox restarts.
 - Everything else — synced lyrics, cache, fullscreen, search override, youtube.com support — works the same; the code picks `browser.*`/`chrome.*` automatically.
 
@@ -79,13 +79,13 @@ A Chrome Web Store listing is in progress.
 Lyrics lookup flow:
 
 1. The content script identifies the current track from a layered chain: player bar DOM (ad-safe) → sniffed Innertube metadata → Media Session → `movie_player` API — keyed by videoId when the player bridge is live. On youtube.com it uses the bridge + sniffed "Music in this video" rows, falling back to `Artist - Title` title parsing — and only runs on videos that look like music.
-2. The background worker queries LRCLIB for an exact match, falls back to LRCLIB search, then to lrc.cx (Apple Music catalogue data — preferring word-timed TTML entries, scored by title/artist/duration similarity). YouTube Music's own lyrics (sniffed or scraped) are the last resort.
+2. The background worker queries LRCLIB for an exact match, falls back to LRCLIB search, then to lrc.cx (queried in parallel so a miss costs no extra wait; Apple Music catalogue data — preferring word-timed TTML entries, scored by title/artist/duration similarity). YouTube Music's own lyrics (sniffed or scraped) are the last resort.
 3. Results are cached in memory and persisted to `chrome.storage.local` (30-day TTL for lyrics, 3-day for misses, ~250-entry LRU), so replayed songs load instantly and work offline.
 4. `video.currentTime` drives the active-line highlight and per-word progress; YouTube's song↔video segment map fixes music-video timing automatically, and a per-song manual offset covers the rest.
 
 ## Privacy
 
-Only the current track's title, artist, album, and duration are sent to the lyrics providers (LRCLIB and lrc.cx) to find lyrics — and only when lyrics are being shown and not already cached. Playback position never leaves the page. Cached lyrics and sync offsets are stored locally in your browser. See [store/privacy-policy.html](store/privacy-policy.html) for the full policy.
+Only the current track's title, artist, album, and duration are sent to the lyrics providers (LRCLIB and lrc.cx) to find lyrics — when lyrics are being shown, or when a song starts on YouTube Music with auto-open enabled (the default), and only if they are not already cached. Playback position never leaves the page. Cached lyrics and sync offsets are stored locally in your browser. See [store/privacy-policy.html](store/privacy-policy.html) for the full policy.
 
 ## Notes
 

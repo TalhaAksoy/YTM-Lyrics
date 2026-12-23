@@ -7,6 +7,8 @@ const browserAPI = globalThis.browser || globalThis.chrome;
 const LRCLIB = 'https://lrclib.net/api';
 const LRCCX = 'https://api.lrc.cx/jsonapi';
 const FETCH_TIMEOUT_MS = 9000;
+// Roomy enough that karaoke matches (sorted first) cannot crowd out the rest.
+const SEARCH_LIMIT = 20;
 
 browserAPI.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg) return false;
@@ -220,8 +222,8 @@ async function searchLyrics(track) {
       }
     }
   } catch { /* provider down */ }
-  items.sort((a, b) => (rank[a.kind] || 3) - (rank[b.kind] || 3));
-  return { ok: true, items: items.slice(0, 8) };
+  items.sort((a, b) => (rank[a.kind] ?? 3) - (rank[b.kind] ?? 3));
+  return { ok: true, items: items.slice(0, SEARCH_LIMIT) };
 }
 
 function pickBestLrccx(list, track, relaxed) {

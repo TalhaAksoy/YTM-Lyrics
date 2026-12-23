@@ -3,6 +3,8 @@
 // DOM: publishes playback snapshots as `ytml-player-snapshot` CustomEvents and
 // executes seek/transport commands arriving as `ytml-cmd` events. The API
 // surface (getVideoData/getPlayerResponse/seekTo) is stable across DOM changes.
+// Event details are JSON strings: Firefox denies page scripts access to objects
+// created in the isolated content-script world, while strings cross freely.
 (() => {
   'use strict';
   if (window.__ytmlBridge) return;
@@ -40,7 +42,7 @@
       const adShowing = p.classList && p.classList.contains('ad-showing');
 
       document.dispatchEvent(new CustomEvent(SNAP_EVENT, {
-        detail: {
+        detail: JSON.stringify({
           videoId,
           title,
           artist: (d && d.author) || '',
@@ -52,7 +54,7 @@
           mvType: (resp && resp.videoDetails && resp.videoDetails.musicVideoType) || '',
           ad: !!adShowing,
           t: Date.now(),
-        },
+        }),
       }));
     } catch {
       /* player mid-rebuild */
@@ -88,8 +90,8 @@
   document.addEventListener(CMD_EVENT, e => {
     const p = player || document.getElementById('movie_player');
     if (!p) return;
-    const d = (e && e.detail) || {};
     try {
+      const d = JSON.parse(e.detail);
       if (d.op === 'seek' && isFinite(d.t)) {
         if (p.seekTo) p.seekTo(d.t, true);
         if (p.playVideo) p.playVideo();
