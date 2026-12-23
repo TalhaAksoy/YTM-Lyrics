@@ -31,7 +31,11 @@
 
       let duration = p.getDuration ? p.getDuration() : 0;
       if (prog && isFinite(prog.duration) && prog.duration > 0) duration = prog.duration;
-      const metaLen = Number(resp && resp.videoDetails && resp.videoDetails.lengthSeconds);
+      // Around a track change the response can still describe the previous song;
+      // its length under the new videoId would match lyrics to the wrong one.
+      const details = resp && resp.videoDetails;
+      const current = details && d && details.videoId === d.video_id;
+      const metaLen = Number(current && details.lengthSeconds);
       if (isFinite(metaLen) && metaLen > 0) duration = metaLen;
 
       const videoId = d && d.video_id;

@@ -12,7 +12,7 @@
   const IS_YTM = location.hostname === 'music.youtube.com';
   const IS_YT = location.hostname === 'www.youtube.com';
 
-  const STORE_LYRICS = 'ytmlCacheV4'; // {key: {data, ts}} — bumped: v3 may hold previous-song lyrics scraped mid-transition
+  const STORE_LYRICS = 'ytmlCacheV5'; // {key: {data, ts, sig, manual}} — bumped: v4 may hold wrong-song matches
   const STORE_OFFSETS = 'ytmlOffsets'; // {key: seconds}
   const STORE_NOSYNC = 'ytmlNosync'; // {key: true} — per-song "show lyrics statically"
   const STORE_PREFS = 'ytmlPrefs'; // {fill, autoOpen, yt}
@@ -20,6 +20,8 @@
   const TTL_LYRICS = 30 * 24 * 3600e3;
   const TTL_NONE = 3 * 24 * 3600e3;
   const MAX_FETCH_RETRIES = 4;
+  const MAX_REQUERIES = 2; // repeat lookups per song when better metadata shows up
+  const META_WAIT_MS = 1200; // how long a lookup waits for YouTube's own track metadata
   const AUTOOPEN_ONCE = true;
 
   const LYRICS_LABELS = [
@@ -104,7 +106,10 @@
   const retryAfter = new Map(); // key -> timestamp
   const inflight = new Set(); // keys with a storage/provider lookup running
   const settled = new Set(); // keys whose lookup finished (or that the user picked by hand)
-  const noneSig = new Map(); // key -> metadata signature a 'none' was queried with
+  const askedSig = new Map(); // key -> metadata signature the settled result was queried with
+  const requeries = new Map(); // key -> count
+  const manual = new Set(); // keys whose lyrics the user picked by hand
+  const checked = new Set(); // keys whose match was compared with YouTube's own lyrics
   const offsets = new Map(); // key -> seconds
   const nosync = new Set(); // track.key set — synced lyrics rendered as static text
   const prefs = { fill: false, autoOpen: true, yt: true };
@@ -206,6 +211,7 @@
             if (lyrKey === trackKey) appliedKey = null;
           }
         }
+        checkAgainstNative(d.videoId);
       }
       schedule();
     } else if (d.type === 'probe') {
@@ -385,6 +391,10 @@
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .trim();
   }
+  // Did `now` resolve better than what the result was asked with? A verified
+  // artist never gets replaced by a guessed one.
+  const sigImproved = (asked, now) =>
+    !!asked && asked !== now && !(asked.endsWith('|1') && !now.endsWith('|1'));
   const trackSig = t => `${normText(t.title)}|${normText(t.artist)}|${t.artistTrusted ? 1 : 0}`;
 
   function getTrack() {
@@ -394,8 +404,10 @@
       const meta = sniffedMeta.get(snap.videoId);
       const music = meta && meta.music;
       const parsed = parseYtTitle(snap.title, snap.artist);
-      const title = (music && music.song) || parsed.title;
-      let artist = (music && music.artist) || parsed.artist;
+      // A song entry (square artwork) in the queue metadata is catalogue data.
+      const song = meta && meta.title && meta.artist && !meta.isVideo ? meta : null;
+      const title = (music && music.song) || (song && song.title) || parsed.title;
+      let artist = (music && music.artist) || (song && song.artist) || parsed.artist;
       if (!title) return null;
       const isMusic =
         !!(music && (music.song || music.artist)) ||
@@ -407,7 +419,7 @@
       if (!dur) return null;
       // Structured "Music in this video" rows carry the canonical artist;
       // title-parsed/channel names are only hints for provider matching.
-      let artistTrusted = !!(music && music.artist);
+      let artistTrusted = !!((music && music.artist) || song);
       if (artist && /\s*[-–]\s*Topic$/i.test(artist)) {
         artist = artist.replace(/\s*[-–]\s*Topic$/i, '');
         artistTrusted = true;
@@ -422,6 +434,8 @@
         meta,
         isMusic,
         artistTrusted,
+        rawTitle: snap.title,
+        channel: snap.artist,
       };
     }
 
@@ -1064,6 +1078,7 @@
     if (!it.res || !key) return;
     cache.set(key, it.res);
     settled.add(key); // a lookup still in flight must not replace the pick
+    manual.add(key);
     persistLyrics(key, it.res);
     const liveKey = playerSnap && playerSnap.videoId ? `v:${playerSnap.videoId}` : trackKey;
     if (key === liveKey) {
@@ -1288,7 +1303,7 @@
     if (offsetsLoaded) return;
     offsetsLoaded = true;
     try {
-      await browserAPI.storage.local.remove(['ytmlCache', 'ytmlCacheV2', 'ytmlCacheV3']); // stale caches: unverified matches / noisy titles / mid-transition scrapes
+      await browserAPI.storage.local.remove(['ytmlCache', 'ytmlCacheV2', 'ytmlCacheV3', 'ytmlCacheV4']); // stale caches: unverified or loosely matched lyrics
     } catch { /* storage unavailable */ }
     try {
       const obj = (await browserAPI.storage.local.get(STORE_OFFSETS))[STORE_OFFSETS];
@@ -1380,7 +1395,7 @@
       // YouTube Music's own plain text means the providers had nothing — a miss.
       const ttl = entry.data && entry.data.source !== 'ytm' ? TTL_LYRICS : TTL_NONE;
       if (Date.now() - (entry.ts || 0) > ttl) return undefined;
-      return entry.data || 'none';
+      return entry;
     } catch {
       return undefined;
     }
@@ -1389,7 +1404,7 @@
   let storeWriteTimer = null;
   const pendingStoreWrites = new Map();
   function persistLyrics(key, data) {
-    pendingStoreWrites.set(key, { data, ts: Date.now() });
+    pendingStoreWrites.set(key, { data, ts: Date.now(), sig: askedSig.get(key), manual: manual.has(key) });
     storageMiss.delete(key);
     clearTimeout(storeWriteTimer);
     storeWriteTimer = setTimeout(async () => {
@@ -1678,34 +1693,89 @@
     });
   }
 
+  // Right after a track change only the player's own title/channel are known;
+  // the queue metadata (verified artist, album) follows within a second.
+  async function withMeta(track) {
+    const until = performance.now() + META_WAIT_MS;
+    while (track.videoId && !track.artistTrusted && !sniffedMeta.has(track.videoId) && performance.now() < until) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const now = getTrack();
+    return now && now.key === track.key ? now : track;
+  }
+
+  // YouTube's own lyrics for this video arrive on their own schedule. When they
+  // turn out to be a different text than the match on screen, the match is the
+  // wrong song: look again with them as reference, or fall back to them.
+  async function checkAgainstNative(videoId) {
+    const key = `v:${videoId}`;
+    const native = sniffedLyrics.get(videoId);
+    const data = cache.get(key);
+    if (!native || !native.text || !data || !data.lines || data.source === 'ytm' || data.instrumental) return;
+    if (!settled.has(key) || manual.has(key) || checked.has(key)) return;
+    checked.add(key);
+    try {
+      const b = data.lines.map(l => l.text).join('\n');
+      const verdict = await browserAPI.runtime.sendMessage({ type: 'checkLyrics', a: native.text, b });
+      if (!verdict || verdict.same !== false) return;
+      const track = getTrack();
+      let better = null;
+      if (track && track.key === key) {
+        const res = await browserAPI.runtime.sendMessage({ type: 'fetchLyrics', track: { ...track, reference: native.text } });
+        better = res && res.data;
+      }
+      if (manual.has(key)) return;
+      better = better || ytmLyricsResult(native.text, native.source);
+      if (!better) return;
+      dbg('wrong match replaced:', key, '→', better.source);
+      cache.set(key, better);
+      persistLyrics(key, better);
+      if (appliedKey === key) appliedKey = null;
+      schedule();
+    } catch { /* background unavailable — keep what we have */ }
+  }
+
   async function fetchTrack(track) {
     // Sniffed native lyrics may already be cached as an interim — keep them.
     if (!cache.has(track.key)) cache.set(track.key, 'pending');
     try {
       const stored = await storedLyrics(track.key);
       if (settled.has(track.key)) return;
-      if (stored !== undefined) {
+      if (stored && stored.manual) manual.add(track.key);
+      if (stored && (stored.manual || !sigImproved(stored.sig, trackSig(track)) || !track.artistTrusted)) {
         settled.add(track.key);
-        cache.set(track.key, stored === 'none' ? nativeFallback(track) || 'none' : stored);
+        if (stored.sig) askedSig.set(track.key, stored.sig);
+        cache.set(track.key, stored.data || nativeFallback(track) || 'none');
         if (appliedKey === track.key) appliedKey = null;
+        checkAgainstNative(track.videoId);
         return;
       }
-      const res = await browserAPI.runtime.sendMessage({ type: 'fetchLyrics', track });
+      track = await withMeta(track);
+      const native = sniffedLyrics.get(track.videoId);
+      const res = await browserAPI.runtime.sendMessage({
+        type: 'fetchLyrics',
+        track: { ...track, reference: (native && native.text) || '' },
+      });
       if (settled.has(track.key)) return; // picked by hand meanwhile
       if (res && res.ok) {
         settled.add(track.key);
+        askedSig.set(track.key, trackSig(track));
+        if (native && native.text) checked.add(track.key);
         // Everything nativeFallback reads is keyed/checked by track.videoId, so
         // a mid-fetch track change still caches the right song under track.key.
         const data = res.data || nativeFallback(track) || null;
         const val = data || 'none';
         cache.set(track.key, val);
-        if (!data) noneSig.set(track.key, trackSig(track));
         // Persist misses only for trustworthy metadata — a degraded-field miss
         // (channel-name artist, meta not yet sniffed) stays session-only so a
         // better-formed later query isn't locked out for the miss TTL.
         if (data || track.artistTrusted !== false) persistLyrics(track.key, data);
         // A real result upgrades whatever interim/native lyrics are showing.
-        if (data && appliedKey === track.key) appliedKey = null;
+        if (appliedKey === track.key) appliedKey = null;
+        const m = res.data && res.data.match;
+        dbg(`match: asked "${track.title}" · "${track.artist}" ${track.duration}s trusted=${!!track.artistTrusted} → ` +
+          (m ? `"${m.title}" · "${m.artist}" ${m.duration || '?'}s cost=${m.cost} (${res.data.source})` : 'nothing'));
+        checkAgainstNative(track.videoId);
       } else {
         // Keep lyrics the sniffer cached while the provider fetch was in
         // flight — only delete the 'pending' marker we set ourselves.
@@ -1716,7 +1786,7 @@
           settled.add(track.key);
           if (!cache.has(track.key)) {
             cache.set(track.key, 'none');
-            noneSig.set(track.key, trackSig(track));
+            askedSig.set(track.key, trackSig(track));
           }
           dbg('gave up fetching', track.key);
         } else {
@@ -1821,18 +1891,21 @@
       if (fullscreen) updateFsMeta();
     }
 
-    let cached = cache.get(track.key);
+    // The result was queried with whatever metadata was available at the time.
+    // If that has since improved (queue meta landed, real artist resolved), take
+    // another shot — a wrong match is as stale as a miss.
+    if (settled.has(track.key) && !manual.has(track.key) &&
+        sigImproved(askedSig.get(track.key), trackSig(track)) &&
+        (requeries.get(track.key) || 0) < MAX_REQUERIES) {
+      requeries.set(track.key, (requeries.get(track.key) || 0) + 1);
+      askedSig.delete(track.key);
+      settled.delete(track.key);
+      checked.delete(track.key);
+      if (cache.get(track.key) === 'none') cache.delete(track.key);
+    }
+    const cached = cache.get(track.key);
     if (cached === 'none') {
-      // The miss was queried with whatever metadata was available at the time —
-      // if the signature has since improved (queue meta landed, real artist
-      // resolved), evict it and take one more shot rather than caching stale.
-      const sig = noneSig.get(track.key);
-      if (sig && sig !== trackSig(track)) {
-        noneSig.delete(track.key);
-        settled.delete(track.key);
-        cache.delete(track.key);
-        cached = undefined;
-      } else if ((IS_YT || forcedLyricsSelected()) && ensureUI()) {
+      if ((IS_YT || forcedLyricsSelected()) && ensureUI()) {
         renderStatus('No lyrics found for this song');
         return;
       } else {

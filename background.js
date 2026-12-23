@@ -24,6 +24,10 @@ browserAPI.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false, items: [] }));
     return true;
   }
+  if (msg.type === 'checkLyrics') {
+    sendResponse({ same: sameLyrics(msg.a, msg.b) });
+    return false;
+  }
   // Content scripts cannot fetch chrome-extension:// URLs (styles.css is not
   // web-accessible) — the PiP window gets its stylesheet through us instead.
   if (msg.type === 'pipCss') {
@@ -43,84 +47,87 @@ browserAPI.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // genuinely not found) or { ok: false, error } on a transient failure that
 // should not be cached as "no lyrics".
 async function fetchLyrics(track) {
-  // Providers race; LRCLIB wins on any hit — resolve the moment it lands
-  // instead of waiting out lrc.cx's leg. lrc.cx still runs (it is the only
-  // fallback when LRCLIB misses), but a hit never waits for it.
+  // Providers race. A LRCLIB hit that clearly is this song resolves the moment
+  // it lands; a doubtful one waits for lrc.cx and the better match wins.
   const xp = fromLRCCX(track).then(v => ({ v }), e => ({ e }));
   const l = await fromLRCLIB(track).then(v => ({ v }), e => ({ e }));
-  if (l.v) return { ok: true, data: l.v };
+  if (l.v && l.v.cost <= SURE_COST) return { ok: true, data: toResult(l.v) };
   const x = await xp;
-  if (x.v) return { ok: true, data: x.v };
+  const hit = l.v && x.v ? (x.v.cost + PROVIDER_MARGIN < l.v.cost ? x.v : l.v) : l.v || x.v;
+  if (hit) return { ok: true, data: toResult(hit) };
   const sawError = !!l.e || !!x.e;
   return sawError ? { ok: false, error: 'fetch-failed' } : { ok: true, data: null };
 }
 
 async function fromLRCLIB(track) {
+  if (!track.title) return null;
+  const search = params => fetchJson(`${LRCLIB}/search?${new URLSearchParams(params)}`);
+  const found = [];
+  const add = list => { if (Array.isArray(list)) found.push(...list); };
+  const pick = () => pickBest(found, track, lrclibCandidate);
+
+  if (track.artistTrusted === false) {
+    // Upload titles mix artist, song and noise in any order — free-text search
+    // finds the song without guessing which part is which.
+    const parts = titleParts(track);
+    if (parts.length > 1) add(await search({ q: parts.slice(0, 2).join(' ') }));
+    else add(await search({ track_name: parts[0], artist_name: splitArtists(channelOf(track) || track.artist)[0] || '' }));
+    const hit = pick();
+    if (hit) return hit;
+    add(await search({ track_name: parts.length > 1 ? track.title : parts[0] }));
+    return pick();
+  }
+
   // LRCLIB 400s on empty param values — only send what we actually have,
   // and never let a failed /get skip the broader /search.
-  const getParams = new URLSearchParams();
-  if (track.title) getParams.set('track_name', track.title);
+  const getParams = new URLSearchParams({ track_name: track.title });
   if (track.artist) getParams.set('artist_name', track.artist);
   if (track.album) getParams.set('album_name', track.album);
   if (track.duration) getParams.set('duration', String(Math.round(track.duration)));
-
   let getErr = null;
-  const exact = getParams.has('track_name')
-    ? await fetchJson(`${LRCLIB}/get?${getParams}`).catch(e => { getErr = e; return null; })
-    : null;
-  const parsed = exact && exact.notfound !== true ? lrclibToLyrics(exact) : null;
-  if (parsed) return parsed;
+  const exact = await fetchJson(`${LRCLIB}/get?${getParams}`).catch(e => { getErr = e; return null; });
+  if (exact && exact.notfound !== true) add([exact]);
+  const direct = pick();
+  if (direct && direct.cost <= SURE_COST) return direct;
 
-  const searchParams = new URLSearchParams();
-  if (track.title) searchParams.set('track_name', track.title);
-  if (track.artist) searchParams.set('artist_name', track.artist);
-  if (!searchParams.has('track_name')) return null;
-  const list = await fetchJson(`${LRCLIB}/search?${searchParams}`);
-  if (Array.isArray(list) && list.length) {
-    const strict = lrclibToLyrics(pickBestLrclib(list, track));
-    if (strict) return strict;
+  const params = { track_name: track.title };
+  if (track.artist) params.artist_name = track.artist;
+  add(await search(params));
+  let hit = pick();
+  // "A, B" credits rarely match the catalogue's spelling — the lead artist and
+  // the undecorated title do.
+  const lead = splitArtists(track.artist)[0];
+  const bare = bareTitle(track.title, lead);
+  if (!hit && lead && (lead !== track.artist || bare !== track.title)) {
+    add(await search({ track_name: bare, artist_name: lead }));
+    hit = pick();
   }
-  // Channel/uploader artists (untrusted) both starve /search server-side and
-  // fail artistOk — retry title-only with duration as the anchor.
-  if (track.artist && track.artistTrusted === false) {
-    const wide = await fetchJson(`${LRCLIB}/search?${new URLSearchParams({ track_name: track.title })}`);
-    if (Array.isArray(wide) && wide.length) {
-      const hit = lrclibToLyrics(pickBestLrclib(wide, track, true));
-      if (hit) return hit;
-    }
-  }
+  if (hit) return hit;
   // /search came back empty but /get failed transiently — surface the error
   // so the caller retries instead of caching a false "not found".
   if (getErr) throw getErr;
   return null;
 }
 
-// A wrong-song match is worse than no lyrics: candidates must verify against
-// the requested title and artist before duration/sync quality is even scored.
-function pickBestLrclib(list, track, relaxed) {
-  const wantTitle = norm(track.title);
-  const wantArtist = norm(track.artist);
-  let best = null;
-  let bestScore = Infinity;
-  for (const item of list) {
-    if (!item || (!item.syncedLyrics && !item.plainLyrics)) continue;
-    if (!titleOk(wantTitle, norm(item.trackName))) continue;
-    if (relaxed) {
-      // No trustworthy artist — duration becomes the anchor. ±5s rejects the
-      // original recording on nightcore-style edits while passing the same
-      // recording's catalogue entries.
-      if (!track.duration || typeof item.duration !== 'number' || Math.abs(item.duration - track.duration) > 5) continue;
-    } else if (!artistOk(wantArtist, norm(item.artistName))) continue;
-    let score = item.syncedLyrics ? 0 : 1000;
-    if (typeof item.duration === 'number' && track.duration) {
-      score += Math.abs(item.duration - track.duration);
-    }
-    if (score < bestScore) {
-      bestScore = score;
-      best = item;
-    }
-  }
-  return best;
+const lrclibCandidate = item => ({
+  title: item.trackName,
+  artist: item.artistName,
+  album: item.albumName,
+  duration: item.duration,
+  lyrics: lrclibToLyrics(item),
+});
+
+const lrccxCandidate = item => ({
+  title: item.title,
+  artist: item.artist,
+  album: item.album,
+  duration: item.duration,
+  lyrics: lrccxToLyrics(item),
+});
+
+function toResult(hit) {
+  const { title, artist, duration } = hit.cand;
+  return Object.assign({}, hit.cand.lyrics, { match: { title, artist, duration, cost: hit.cost } });
 }
 
 function lrclibToLyrics(data) {
@@ -140,21 +147,35 @@ function lrclibToLyrics(data) {
 // lrc.cx aggregates Apple Music catalogue data: entries can carry `lrc_ttml`
 // (word-timed TTML) in addition to line-level `lrc`.
 async function fromLRCCX(track) {
-  const params = new URLSearchParams({ title: track.title || '' });
-  if (track.artist) params.set('artist', track.artist);
-  if (track.album) params.set('album', track.album);
+  if (!track.title) return null;
+  const search = params => fetchJson(`${LRCCX}?${new URLSearchParams(params)}`);
+  const found = [];
+  const add = list => { if (Array.isArray(list)) found.push(...list); };
+  const pick = () => pickBest(found, track, lrccxCandidate);
 
-  const list = await fetchJson(`${LRCCX}?${params}`);
-  if (Array.isArray(list) && list.length) {
-    const strict = lrccxToLyrics(pickBestLrccx(list, track));
-    if (strict) return strict;
+  if (track.artistTrusted === false) {
+    const parts = titleParts(track);
+    if (parts.length > 1) {
+      // "Artist - Title" and "Title - Artist" uploads are equally common.
+      const lists = await Promise.all([
+        search({ title: parts[1], artist: parts[0] }),
+        search({ title: parts[0], artist: parts[1] }),
+      ]);
+      lists.forEach(add);
+      return pick();
+    }
+    add(await search({ title: parts[0], artist: channelOf(track) || track.artist || '' }));
+    const hit = pick();
+    if (hit) return hit;
+    add(await search({ title: parts[0] }));
+    return pick();
   }
-  // Same relaxed pass as LRCLIB for untrusted (channel-name) artists.
-  if (track.artist && track.artistTrusted === false) {
-    const wide = await fetchJson(`${LRCCX}?${new URLSearchParams({ title: track.title })}`);
-    if (Array.isArray(wide) && wide.length) return lrccxToLyrics(pickBestLrccx(wide, track, true));
-  }
-  return null;
+
+  const params = { title: track.title };
+  if (track.artist) params.artist = track.artist;
+  if (track.album) params.album = track.album;
+  add(await search(params));
+  return pick();
 }
 
 function lrccxToLyrics(item) {
@@ -226,85 +247,246 @@ async function searchLyrics(track) {
   return { ok: true, items: items.slice(0, SEARCH_LIMIT) };
 }
 
-function pickBestLrccx(list, track, relaxed) {
-  const wantTitle = norm(track.title);
-  const wantArtist = norm(track.artist);
-  let best = null;
-  let bestScore = Infinity;
-  for (const item of list) {
-    if (!item || (!item.lrc_ttml && !item.lrc)) continue;
-    const title = norm(item.title);
-    const artist = norm(item.artist);
-    if (!titleOk(wantTitle, title)) continue;
-    if (relaxed) {
-      if (!track.duration || typeof item.duration !== 'number' || Math.abs(item.duration - track.duration) > 5) continue;
-    } else if (!artistOk(wantArtist, artist)) continue;
-    let score = item.lrc_ttml ? 0 : 400;
-    if (wantTitle && title !== wantTitle) score += 30;
-    if (wantArtist && artist !== wantArtist) score += 20;
-    if (typeof item.duration === 'number' && track.duration) {
-      score += Math.min(Math.abs(item.duration - track.duration) * 4, 120);
-    }
-    if (typeof item.score === 'number') score -= Math.min(item.score, 100) * 0.1;
-    if (score < bestScore) {
-      bestScore = score;
-      best = item;
-    }
-  }
-  return best;
-}
+// ---- Matching ----
+// A wrong song is worse than no lyrics. Every candidate has to prove its title
+// and artist; what is left over (duration, version, sync quality) becomes a
+// cost, and the cheapest candidate wins.
+const SURE_COST = 8; // at or below: no need to hear the other provider out
+const PROVIDER_MARGIN = 8; // lrc.cx has to be this much better than LRCLIB
 
-function contained(shorter, longer, minLen) {
-  return shorter.length >= minLen && longer.includes(shorter);
-}
-
-// Catalogue title decorations — extra words that don't make it a different
-// song (edits, packaging, upload qualifiers).
+// Words that may be extra on either side without making it a different song.
 const TITLE_DECOR = new Set([
-  'remaster', 'remastered', 'version', 'edit', 'mix', 'live', 'acoustic', 'deluxe',
-  'radio', 'single', 'explicit', 'feat', 'ft', 'with', 'prod', 'nightcore', 'sped',
-  'speed', 'slowed', 'reverb', 'up', 'down', 'bootleg', 'cover', 'karaoke',
-  'official', 'audio', 'video', 'lyric', 'lyrics', 'visualizer', 'hd', 'hq',
-  'mono', 'stereo', 'clean', 'extended', 'original', '8d', '16d', 'tiktok', 'bass', 'boosted',
+  'remaster', 'remastered', 'version', 'versiyon', 'edit', 'mix', 'deluxe', 'radio', 'single',
+  'album', 'explicit', 'feat', 'ft', 'with', 'prod', 'by', 'up', 'down', 'official', 'resmi',
+  'audio', 'video', 'videosu', 'klip', 'clip', 'music', 'muzik', 'mv', 'lyric', 'lyrics', 'sarki',
+  'sozleri', 'sozlu', 'soz', 'sozler', 'visualizer', 'visualiser', 'hd', 'hq', '4k', '8k', 'mono',
+  'stereo', 'clean', 'original', 'orijinal', 'digital', 'tiktok', 'bass', 'boosted', 'ost', 'the',
+]);
+// Same words, different recording: allowed, but timings will not line up.
+const TITLE_VERSIONS = new Set([
+  'live', 'canli', 'konser', 'unplugged', 'acoustic', 'akustik', 'remix', 'demo', 'cover',
+  'karaoke', 'instrumental', 'enstrumantal', 'extended', 'orchestral', 'nightcore', 'sped',
+  'speed', 'slowed', 'reverb', 'bootleg', '8d', '16d', 'mixed', 'alternate',
+]);
+const ARTIST_DECOR = new Set([
+  'the', 'band', 'official', 'resmi', 'topic', 'vevo', 'music', 'muzik', 'grubu', 'channel', 'kanali', 'tv',
 ]);
 
-function titleOk(want, got) {
-  if (!want) return true;
-  if (!got) return false;
-  if (want === got) return true;
-  const [s, l] = want.length <= got.length ? [want, got] : [got, want];
-  if (contained(s, l, 6)) return true;
-  // Short titles can't use substring containment — accept when the longer side
-  // only adds decoration tokens and keeps every short-side token whole.
-  const sToks = s.split(' ');
-  const lToks = l.split(' ');
-  return sToks.every(t => lToks.includes(t)) && lToks.every(t => sToks.includes(t) || TITLE_DECOR.has(t));
+const clean = s => fold(s).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const norm = s => clean((s || '').replace(/\(.*?\)|\[.*?\]/g, ' ')) || clean(s);
+const glue = s => s.replace(/ /g, '');
+const channelOf = track => (track.channel === undefined ? track.artist : track.channel) || '';
+
+function fold(s) {
+  // "ı" has no decomposition, so NFD alone leaves KIRMIZI ≠ Kırmızı.
+  return (s || '').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ı/g, 'i');
 }
 
-function artistOk(want, got) {
-  if (!want) return true;
-  if (!got) return false;
-  if (want === got) return true;
-  // Whitespace-agnostic compare first — catalogue names are frequently
-  // glued/split differently ("NightcoreReality" vs "Nightcore Reality").
-  const wg = want.replace(/ /g, '');
-  const gg = got.replace(/ /g, '');
-  if (wg === gg) return true;
-  const [ws, gl] = wg.length <= gg.length ? [wg, gg] : [gg, wg];
-  if (contained(ws, gl, 5)) return true;
-  const stop = new Set(['the', 'feat', 'ft', 'and', 'with', 'x']);
-  const gb = new Set(got.split(' '));
-  return want.split(' ').some(t => t.length >= 3 && !stop.has(t) && gb.has(t));
-}
-
-function norm(s) {
-  return (s || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
+// The song name without brackets, " - Remastered 2009" tails or an
+// "Artist - " prefix.
+function bareTitle(title, artist) {
+  const parts = (title || '')
     .replace(/\(.*?\)|\[.*?\]/g, ' ')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
+    .split(/\s+[-–—]\s+/)
+    .map(p => p.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  return parts.find(p => !sameArtist(p, artist)) || parts[0] || title;
+}
+
+function splitArtists(artist) {
+  return (artist || '')
+    .split(/\s*[,;/&、・]\s*|\s+(?:feat\.?|ft\.?|featuring|vs\.?|x|ve|and|with)\s+/i)
+    .map(a => a.trim())
+    .filter(Boolean);
+}
+
+// Dash/pipe-separated pieces of an upload title, without packaging words.
+function titleParts(track) {
+  const raw = track.rawTitle || track.title;
+  const parts = raw
+    .replace(/\(.*?\)|\[.*?\]/g, ' ')
+    .split(/\s+[-–—]\s+|\s*[|｜]\s*/)
+    .map(p => p.split(/\s+/).filter(w => {
+      const t = clean(w);
+      return t && !(TITLE_DECOR.has(t) && !['the', 'up', 'down', 'by', 'with'].includes(t));
+    }).join(' '))
+    .filter(Boolean);
+  return parts.length ? parts : [track.title];
+}
+
+function dice(a, b) {
+  const grams = s => {
+    const set = new Set();
+    for (let i = 0; i + 1 < s.length; i++) set.add(s.slice(i, i + 2));
+    return set;
+  };
+  const x = grams(a);
+  const y = grams(b);
+  let n = 0;
+  for (const g of x) if (y.has(g)) n++;
+  return x.size + y.size ? (2 * n) / (x.size + y.size) : 0;
+}
+
+// 0 = same title, higher = weaker, null = a different song. `explained` holds
+// words that may be left over because they name the artist.
+function titleCost(want, got, explained) {
+  if (!want || !got) return null;
+  if (glue(want) === glue(got)) return 0;
+  const a = want.split(' ');
+  const b = got.split(' ');
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  const extraOk = t => TITLE_DECOR.has(t) || TITLE_VERSIONS.has(t) || explained.has(t) || /^(19|20)\d\d$/.test(t);
+  // An entry named after the artist would otherwise fit all of their songs.
+  if (short.every(t => long.includes(t)) && !short.every(t => TITLE_DECOR.has(t) || explained.has(t))) {
+    // "Yellow" vs "Yellow Submarine": unexplained words mean another song.
+    if (long.every(t => short.includes(t) || extraOk(t))) return 2;
+    return null;
+  }
+  return glue(want).length >= 8 && dice(glue(want), glue(got)) >= 0.86 ? 6 : null;
+}
+
+function sameArtist(a, b) {
+  const x = clean(a);
+  const y = clean(b);
+  if (!x || !y) return false;
+  const strip = s => s.split(' ').filter(t => !ARTIST_DECOR.has(t)).join('').replace(/(vevo|official)$/, '') || glue(s);
+  const gx = strip(x);
+  const gy = strip(y);
+  return gx === gy || (Math.min(gx.length, gy.length) >= 6 && dice(gx, gy) >= 0.86);
+}
+
+const anyArtist = (a, b) =>
+  sameArtist(a, b) || splitArtists(a).some(x => splitArtists(b).some(y => sameArtist(x, y)));
+
+// Is the artist named in the upload title, apart from the song name itself?
+// "CARTEL" alone does not vouch for the band Cartel and their song "Cartel".
+function namedIn(artist, text, song) {
+  const hay = ` ${clean(text)} `.replace(` ${song} `, ' | ');
+  return [artist, ...splitArtists(artist)].some(a => {
+    const n = clean(a);
+    return n.length >= 3 && hay.includes(` ${n} `);
+  });
+}
+
+const versionsOf = s => new Set(clean(s).split(' ').filter(t => TITLE_VERSIONS.has(t)));
+
+// { cost, sureArtist } or null when the candidate is not this song.
+function judge(cand, track) {
+  const untrusted = track.artistTrusted === false;
+  const raw = track.rawTitle || track.title;
+  const channel = channelOf(track);
+  const gotTitle = norm(cand.title);
+
+  let sureArtist = !track.artist || anyArtist(track.artist, cand.artist);
+  if (!sureArtist && untrusted) sureArtist = anyArtist(channel, cand.artist) || namedIn(cand.artist, raw, gotTitle);
+
+  const explained = new Set(clean(`${cand.artist} ${sureArtist ? track.artist : ''}`).split(' '));
+  const costs = [titleCost(norm(track.title), gotTitle, explained)];
+  if (untrusted) {
+    for (const t of clean(channel).split(' ')) explained.add(t);
+    costs.push(titleCost(norm(raw), gotTitle, explained));
+    // A piece on its own only counts once the artist is accounted for.
+    if (sureArtist) {
+      const parts = titleParts(track);
+      const songs = parts.filter(p => !anyArtist(p, cand.artist));
+      for (const p of songs.length ? songs : parts) costs.push(titleCost(norm(p), gotTitle, explained));
+    }
+  } else {
+    costs.push(titleCost(norm(bareTitle(track.title, track.artist)), norm(bareTitle(cand.title, cand.artist)), explained));
+  }
+  const valid = costs.filter(c => c !== null);
+  if (!valid.length) return null;
+  let cost = Math.min(...valid);
+
+  const diff = track.duration && typeof cand.duration === 'number' && cand.duration > 0
+    ? Math.abs(cand.duration - track.duration)
+    : null;
+  if (!sureArtist) {
+    // Nobody vouches for the artist: same title and same length is the least
+    // it takes. pickBest() still wants the candidates to agree on the words.
+    if (cost > 0 || diff === null || diff > 2) return null;
+    // A known artist that differs is a different artist, unless it is only
+    // written in another script (米津玄師 / Kenshi Yonezu).
+    if (!untrusted && !scriptsDiffer(track.artist, cand.artist)) return null;
+    cost += 25;
+  }
+  // Music videos carry intros and outros the catalogue entry does not have.
+  if (diff === null) cost += 5;
+  else if (diff > 2) cost += untrusted ? Math.min(diff, 40) * 0.5 : Math.min(diff, 60);
+
+  const want = versionsOf(raw);
+  const got = versionsOf(cand.title);
+  for (const v of new Set([...want, ...got])) if (want.has(v) !== got.has(v)) cost += 12;
+
+  const lines = cand.lyrics.lines;
+  const lastTime = lines.length ? lines[lines.length - 1].time : null;
+  if (track.duration && lastTime > track.duration + 8) cost += 15;
+  if (track.album && clean(track.album) === clean(cand.album)) cost -= 1;
+  return { cost, sureArtist };
+}
+
+function pickBest(list, track, toCandidate) {
+  const hits = [];
+  for (const item of list) {
+    if (!item) continue;
+    const cand = toCandidate(item);
+    if (!cand.lyrics) continue;
+    // YouTube's own lyrics for this exact video, when known, settle it.
+    const same = track.reference && !cand.lyrics.instrumental ? sameLyrics(track.reference, linesText(cand.lyrics)) : null;
+    if (same === false) continue;
+    let j = judge(cand, track);
+    if (!j && same) j = { cost: 10, sureArtist: true };
+    if (!j) continue;
+    const { lyrics } = cand;
+    const quality = lyrics.wordSync ? -8 : lyrics.synced || lyrics.instrumental ? 0 : 20;
+    hits.push({ cand, cost: j.cost, sureArtist: j.sureArtist, rank: j.cost + quality });
+  }
+  hits.sort((a, b) => a.rank - b.rank);
+  if (!hits.length || hits.some(h => h.sureArtist)) return hits[0] || null;
+  return pickByConsensus(hits);
+}
+
+// Only title and length match, so different songs may be in here. Accept the
+// lyrics most entries carry; when they are split, or a lone entry has a title
+// too generic to mean anything, do not guess.
+function pickByConsensus(hits) {
+  const groups = [];
+  for (const h of hits) {
+    const text = linesText(h.cand.lyrics);
+    const g = groups.find(x => x.text === text || sameLyrics(x.text, text));
+    if (g) g.hits.push(h);
+    else groups.push({ text, hits: [h] });
+  }
+  groups.sort((a, b) => b.hits.length - a.hits.length);
+  const { hits: top } = groups[0];
+  if (top.length < hits.length * 0.75) return null;
+  if (top.length < 3 && glue(norm(top[0].cand.title)).length < 8) return null;
+  return top[0];
+}
+
+const linesText = lyrics => lyrics.lines.map(l => l.text).join('\n');
+
+function scriptsDiffer(a, b) {
+  const latin = s => (s.match(/\p{Script=Latin}/gu) || []).length / ((s.match(/\p{L}/gu) || []).length || 1);
+  return Math.abs(latin(a) - latin(b)) > 0.3;
+}
+
+// Do two lyric texts belong to the same song? null = cannot tell (too short,
+// or written in different scripts, e.g. a romanisation).
+function sameLyrics(a, b) {
+  const grams = s => {
+    const w = clean(s).split(' ');
+    const set = new Set();
+    for (let i = 0; i + 1 < w.length; i++) set.add(w[i] + ' ' + w[i + 1]);
+    return set;
+  };
+  const x = grams(a);
+  const y = grams(b);
+  if (Math.min(x.size, y.size) < 15 || scriptsDiffer(a, b)) return null;
+  let n = 0;
+  for (const g of x) if (y.has(g)) n++;
+  const share = n / Math.min(x.size, y.size);
+  return share >= 0.35 ? true : share < 0.12 ? false : null;
 }
 
 async function fetchJson(url) {
